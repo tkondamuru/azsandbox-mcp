@@ -1,0 +1,17 @@
+# secrets and local config
+.env
+*.env
+.azsandbox.local.json
+
+# build output
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
