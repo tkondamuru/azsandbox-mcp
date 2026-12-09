@@ -1,16 +1,15 @@
 # azsandbox-mcp
 Go MCP server that lets AI agents safely build, deploy and manage containers in a scoped Azure sandbox.
-Runs on Azure Container Apps, built with [ko](https://ko.build) (no Docker).
+Runs on Azure Container Apps; the image is built in Azure with ACR Tasks (`az acr build`), so no local Docker is needed.
 
 **Status:** milestone 0 — hello world (`echo`, `wait` tools). See [docs/design.md](docs/design.md).
 
-## Prerequisites (Windows)
-- Go 1.24+ — `winget install GoLang.Go`
-- Azure CLI — `winget install Microsoft.AzureCLI`, then `az login`
-- ko — `go install github.com/google/ko@latest`
-- A **personal** Azure subscription
+## Prerequisites
+- **Deploying** (Azure Cloud Shell recommended): Azure CLI + PowerShell only. Cloud Shell has both.
+- **Running locally** (optional): Go 1.25+ (official build from go.dev).
+- A **personal** Azure subscription.
 
-## 1. Build and run locally
+## 1. Build and run locally (optional)
 ```powershell
 go mod tidy
 go build ./...
@@ -29,7 +28,7 @@ identity, and saves names + a generated bearer token to `.azsandbox.local.json` 
 
 ## 3. Deploy and test
 ```powershell
-./deploy/deploy.ps1   # ko build -> ACR -> Container App (scale to zero)
+./deploy/deploy.ps1   # az acr build (in Azure) -> Container App (scale to zero), deployed by digest
 ./deploy/test.ps1     # wake, initialize, tools/list, echo, auth check
 ```
 

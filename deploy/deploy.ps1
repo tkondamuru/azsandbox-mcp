@@ -1,15 +1,11 @@
 <#
 .SYNOPSIS
-  Build with ko (no Docker), push to ACR, create or update the Container App.
+  Build the image in Azure (ACR Tasks: az acr build), then create or update the Container App.
+  Needs only the az CLI and PowerShell - no Docker, Go or ko on this machine.
 
 .EXAMPLE
   ./deploy/deploy.ps1
 #>
-
-# make ko from 'go install' / release download usable without shell profile setup
-$env:PATH = "$HOME/go/bin" + [IO.Path]::PathSeparator + $env:PATH
-if (-not (Get-Command ko -ErrorAction SilentlyContinue)) { throw 'ko not found. Install it into ~/go/bin first (see README).' }
-
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..')
 $cfg = Get-Content (Join-Path $root '.azsandbox.local.json') -Raw | ConvertFrom-Json
@@ -22,25 +18,22 @@ function Invoke-Az {
 
 Push-Location $root
 try {
-  # --- 1. version from git ----------------------------------------------------
-  $env:VERSION = (git describe --tags --always --dirty 2>$null)
-  if (-not $env:VERSION) { $env:VERSION = 'dev' }
-
-  # --- 2. log ko in to ACR with a short-lived token (no Docker needed) ------
-  Write-Host "> ACR login ($($cfg.acrName))" -ForegroundColor Yellow
+  $version = (git describe --tags --always --dirty 2>$null)
+  if (-not $version) { $version = 'dev' }
+  $repo = 'azsandbox-mcp'
   $registry = "$($cfg.acrName).azurecr.io"
-  $acrToken = Invoke-Az acr login -n $cfg.acrName --expose-token --query accessToken -o tsv
-  $acrToken | ko login $registry -u 00000000-0000-0000-0000-000000000000 --password-stdin
-  if ($LASTEXITCODE -ne 0) { throw 'ko login failed' }
 
-  # --- 3. build + push ---------------------------------------------------------
-  Write-Host "> ko build (version $env:VERSION)" -ForegroundColor Yellow
-  $env:KO_DOCKER_REPO = "$registry/azsandbox-mcp"
-  $image = ko build ./cmd/server --bare | Select-Object -Last 1
-  if ($LASTEXITCODE -ne 0 -or -not $image) { throw 'ko build failed' }
+  # --- 1. build in Azure (build log streams here) ----------------------------
+  Write-Host "> az acr build ${repo}:$version" -ForegroundColor Yellow
+  & az acr build -r $cfg.acrName -t "${repo}:$version" --build-arg "VERSION=$version" .
+  if ($LASTEXITCODE -ne 0) { throw 'az acr build failed' }
+
+  # deploy by digest (exact image fingerprint), not by tag
+  $digest = Invoke-Az acr repository show -n $cfg.acrName --image "${repo}:$version" --query digest -o tsv
+  $image = "$registry/$repo@$digest"
   Write-Host "  image: $image"
 
-  # --- 4. create or update the app -----------------------------------------
+  # --- 2. create or update the app -------------------------------------------
   & az containerapp show -g $cfg.hostRg -n $cfg.appName -o none 2>$null
   if ($LASTEXITCODE -ne 0) {
     Write-Host "> creating $($cfg.appName)" -ForegroundColor Yellow
@@ -61,7 +54,7 @@ try {
   }
 
   $fqdn = Invoke-Az containerapp show -g $cfg.hostRg -n $cfg.appName --query properties.configuration.ingress.fqdn -o tsv
-  Write-Host "`nDeployed." -ForegroundColor Green
+  Write-Host "`nDeployed $version." -ForegroundColor Green
   Write-Host "  Health: https://$fqdn/healthz"
   Write-Host "  MCP:    https://$fqdn/mcp"
   Write-Host "Next: ./deploy/test.ps1"

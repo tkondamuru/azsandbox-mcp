@@ -1,0 +1,11 @@
+# az acr build uploads this folder to Azure - keep secrets and noise out
+.git
+.azsandbox.local.json
+.env
+*.env
+server
+server.exe
+bin/
+dist/
+docs/
+deploy/
