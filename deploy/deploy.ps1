@@ -5,6 +5,11 @@
 .EXAMPLE
   ./deploy/deploy.ps1
 #>
+
+# make ko from 'go install' / release download usable without shell profile setup
+$env:PATH = "$HOME/go/bin" + [IO.Path]::PathSeparator + $env:PATH
+if (-not (Get-Command ko -ErrorAction SilentlyContinue)) { throw 'ko not found. Install it into ~/go/bin first (see README).' }
+
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..')
 $cfg = Get-Content (Join-Path $root '.azsandbox.local.json') -Raw | ConvertFrom-Json
