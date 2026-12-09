@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..')
 $cfg = Get-Content (Join-Path $root '.azsandbox.local.json') -Raw | ConvertFrom-Json
 
-function Az {
+function Invoke-Az {
   $out = & az @args
   if ($LASTEXITCODE -ne 0) { throw "az $($args -join ' ') failed (exit $LASTEXITCODE)" }
   return $out
@@ -24,7 +24,7 @@ try {
   # --- 2. log ko in to ACR with a short-lived token (no Docker needed) ------
   Write-Host "> ACR login ($($cfg.acrName))" -ForegroundColor Yellow
   $registry = "$($cfg.acrName).azurecr.io"
-  $acrToken = Az acr login -n $cfg.acrName --expose-token --query accessToken -o tsv
+  $acrToken = Invoke-Az acr login -n $cfg.acrName --expose-token --query accessToken -o tsv
   $acrToken | ko login $registry -u 00000000-0000-0000-0000-000000000000 --password-stdin
   if ($LASTEXITCODE -ne 0) { throw 'ko login failed' }
 
@@ -39,7 +39,7 @@ try {
   & az containerapp show -g $cfg.hostRg -n $cfg.appName -o none 2>$null
   if ($LASTEXITCODE -ne 0) {
     Write-Host "> creating $($cfg.appName)" -ForegroundColor Yellow
-    Az containerapp create -g $cfg.hostRg -n $cfg.appName `
+    Invoke-Az containerapp create -g $cfg.hostRg -n $cfg.appName `
       --environment $cfg.envName `
       --image $image `
       --user-assigned $cfg.identityId `
@@ -52,10 +52,10 @@ try {
       -o none
   } else {
     Write-Host "> updating $($cfg.appName)" -ForegroundColor Yellow
-    Az containerapp update -g $cfg.hostRg -n $cfg.appName --image $image -o none
+    Invoke-Az containerapp update -g $cfg.hostRg -n $cfg.appName --image $image -o none
   }
 
-  $fqdn = Az containerapp show -g $cfg.hostRg -n $cfg.appName --query properties.configuration.ingress.fqdn -o tsv
+  $fqdn = Invoke-Az containerapp show -g $cfg.hostRg -n $cfg.appName --query properties.configuration.ingress.fqdn -o tsv
   Write-Host "`nDeployed." -ForegroundColor Green
   Write-Host "  Health: https://$fqdn/healthz"
   Write-Host "  MCP:    https://$fqdn/mcp"

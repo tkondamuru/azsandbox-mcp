@@ -18,7 +18,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-function Az {
+function Invoke-Az {
   $out = & az @args
   if ($LASTEXITCODE -ne 0) { throw "az $($args -join ' ') failed (exit $LASTEXITCODE)" }
   return $out
@@ -31,42 +31,42 @@ $IdName  = "id-$Prefix-mcp"
 $AppName = "ca-$Prefix-mcp"
 
 # --- 1. confirm subscription -------------------------------------------------
-$sub = Az account show --query "{name:name, id:id, user:user.name}" -o json | ConvertFrom-Json
+$sub = Invoke-Az account show --query "{name:name, id:id, user:user.name}" -o json | ConvertFrom-Json
 Write-Host "Subscription: $($sub.name) ($($sub.id)) as $($sub.user)" -ForegroundColor Cyan
 if ((Read-Host "Is this your PERSONAL subscription? [y/N]") -ne 'y') { throw 'Aborted. Use: az account set -s <id>' }
 
 # --- 2. CLI extension + resource providers (subscription-level, one time) -----
 Write-Host '> containerapp extension + resource providers' -ForegroundColor Yellow
-Az extension add --name containerapp --upgrade --yes | Out-Null
+Invoke-Az extension add --name containerapp --upgrade --yes | Out-Null
 foreach ($ns in 'Microsoft.App', 'Microsoft.OperationalInsights', 'Microsoft.ContainerRegistry', 'Microsoft.ManagedIdentity') {
-  Az provider register --namespace $ns --wait | Out-Null
+  Invoke-Az provider register --namespace $ns --wait | Out-Null
 }
 
 # --- 3. resource groups ------------------------------------------------------
 Write-Host "> resource groups $HostRg, $SbxRg" -ForegroundColor Yellow
-Az group create -n $HostRg -l $Location -o none
-Az group create -n $SbxRg  -l $Location -o none
+Invoke-Az group create -n $HostRg -l $Location -o none
+Invoke-Az group create -n $SbxRg  -l $Location -o none
 
 # --- 4. container registry ---------------------------------------------------
 Write-Host "> ACR $AcrName (Basic, admin user disabled)" -ForegroundColor Yellow
-Az acr create -g $HostRg -n $AcrName --sku Basic --admin-enabled false -o none
-$acrId = Az acr show -n $AcrName --query id -o tsv
+Invoke-Az acr create -g $HostRg -n $AcrName --sku Basic --admin-enabled false -o none
+$acrId = Invoke-Az acr show -n $AcrName --query id -o tsv
 
 # --- 5. managed identity + roles ---------------------------------------------
 Write-Host "> identity $IdName" -ForegroundColor Yellow
-Az identity create -g $HostRg -n $IdName -o none
-$identity = Az identity show -g $HostRg -n $IdName -o json | ConvertFrom-Json
+Invoke-Az identity create -g $HostRg -n $IdName -o none
+$identity = Invoke-Az identity show -g $HostRg -n $IdName -o json | ConvertFrom-Json
 Start-Sleep -Seconds 20   # let the new identity propagate before assigning roles
 
-$sbxRgId = Az group show -n $SbxRg --query id -o tsv
-Az role assignment create --assignee-object-id $identity.principalId --assignee-principal-type ServicePrincipal `
+$sbxRgId = Invoke-Az group show -n $SbxRg --query id -o tsv
+Invoke-Az role assignment create --assignee-object-id $identity.principalId --assignee-principal-type ServicePrincipal `
   --role AcrPull --scope $acrId -o none
-Az role assignment create --assignee-object-id $identity.principalId --assignee-principal-type ServicePrincipal `
+Invoke-Az role assignment create --assignee-object-id $identity.principalId --assignee-principal-type ServicePrincipal `
   --role Contributor --scope $sbxRgId -o none
 
 # --- 6. Container Apps environment (auto-creates a Log Analytics workspace) --
 Write-Host "> Container Apps environment $EnvName (takes a few minutes)" -ForegroundColor Yellow
-Az containerapp env create -g $HostRg -n $EnvName -l $Location -o none
+Invoke-Az containerapp env create -g $HostRg -n $EnvName -l $Location -o none
 
 # --- 7. bearer token + local config ------------------------------------------
 $bytes = New-Object byte[] 32
