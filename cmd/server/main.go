@@ -1,12 +1,22 @@
-// azsandbox-mcp: hello-world milestone.
+// azsandbox-mcp: MCP server for managing containers in a personal Azure
+// sandbox (Milestone 1).
 //
-// A minimal MCP server (Streamable HTTP) with two test tools:
+// Test tools (no Azure needed):
 //   - echo: proves tool calls work end to end
 //   - wait: sleeps N seconds, to test client timeouts and approval prompts
 //
+// Container tools (Azure SDK for Go, scoped to AZURE_SANDBOX_RESOURCE_GROUP):
+//   - list_apps, get_app, get_app_images, swap_image
+//   - tag_image, build_image_from_repo, get_job, wait_job
+//   - get_logs (needs AZURE_LOG_ANALYTICS_WORKSPACE_ID)
+//   - get_domain_verification_id, bind_custom_domain, get_domain_status
+//     (custom domains + managed certificates; the managed certificate
+//     itself is created via a direct ARM call, see tools_domains.go)
+//
 // Endpoints:
-//   GET  /healthz  - unauthenticated, used to wake the app from scale-to-zero
-//   POST /mcp      - MCP endpoint, requires "Authorization: Bearer <MCP_TOKEN>"
+//
+//	GET  /healthz  - unauthenticated, used to wake the app from scale-to-zero
+//	POST /mcp      - MCP endpoint, requires "Authorization: Bearer <MCP_TOKEN>"
 package main
 
 import (
@@ -103,6 +113,54 @@ func main() {
 		Name:        "wait",
 		Description: "Wait the given number of seconds (1-120) then return. Use to test timeouts and approvals.",
 	}, wait)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_apps",
+		Description: "List all Container Apps in the sandbox resource group (AZURE_SANDBOX_RESOURCE_GROUP only), with URL, current image, latest revision, replicas and CPU/memory.",
+	}, listApps)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_app",
+		Description: "Get one Container App's detail: status, URL, current revision/image, ingress, replicas, scale, and environment variable names (never values).",
+	}, getApp)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_app_images",
+		Description: "For one app, show the current image (tag + digest) and all previous images from its revision history, newest first, with revision name, active/traffic weight, health and created time.",
+	}, getAppImages)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "swap_image",
+		Description: "Swap an app to a new image (repo:tag or repo@sha256:<digest>; tags resolve to a digest so the swap is always digest-pinned). Creates a new revision, waits until it is healthy, shifts traffic to it, and keeps the old revision for rollback. Give rollback_to_revision instead to reactivate a previous revision. Never deploys an untagged digest: a digest-only image must already have a tag in ACR (use tag_image first).",
+	}, swapImage)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "tag_image",
+		Description: "Tag an image in ACR by name: copy an existing tag or digest to a new versioned tag. The new tag must not be 'latest'. Every image must have a tag so it can be tracked.",
+	}, tagImage)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "build_image_from_repo",
+		Description: "Build an image from a public GitHub repo with ACR Tasks (no local Docker). Inputs: repo URL, ref (default main), Dockerfile path (default Dockerfile), repository, and a REQUIRED versioned tag — every image must have a tag. Returns a job_id immediately; poll it with get_job / wait_job. Digest is reported once the build succeeds.",
+	}, buildImageFromRepo)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_job",
+		Description: "Get the status of an ACR build job started by build_image_from_repo: status, terminal or not, output images with tags and digests, created/finished times.",
+	}, getJob)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "wait_job",
+		Description: "Wait for an ACR build job (from build_image_from_repo) to finish, polling up to timeout_seconds (5-300, default 45), then return its status. Call again if it timed out.",
+	}, waitJob)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_logs",
+		Description: "Console logs for a Container App (optionally one revision), newest-first reversed to chronological order. Needs AZURE_LOG_ANALYTICS_WORKSPACE_ID.",
+	}, getLogs)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_domain_verification_id",
+		Description: "Get the domain verification id for a Container App plus the exact DNS records to create: TXT asuid.<domain> carrying the verification id, and a CNAME from the subdomain to the app's generated FQDN (or an A record to the environment's static IP for an apex domain). Create those records, then call bind_custom_domain.",
+	}, getDomainVerificationID)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "bind_custom_domain",
+		Description: "Bind a subdomain to a Container App. DNS must already be created (see get_domain_verification_id) — Azure verifies it first. By default creates a free Azure-managed certificate for the domain and binds it (SNI); the certificate issues in the background, so the call returns immediately with bound_pending_certificate unless wait_seconds is given. Use certificate_mode byo with certificate_id for an existing environment certificate, or none for a TLS-disabled binding. Idempotent: call again to flip a pending binding to SNI once the certificate is ready.",
+	}, bindCustomDomain)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_domain_status",
+		Description: "Status of a custom-domain binding: not_bound, dns_pending, certificate_pending, secured, failed, or bound_no_tls, with the certificate's provisioning state and the DNS verification Azure can see. Read-only — poll it while a managed certificate is being issued (it takes minutes). With wait_seconds (0-300) it polls in-process until secured or failed.",
+	}, getDomainStatus)
 
 	// Stateless + JSON responses: no server-side sessions, so a restart or
 	// scale-to-zero never strands a client with a dead session ID.

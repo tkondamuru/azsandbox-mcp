@@ -12,13 +12,13 @@ with captured output and reliable waiting on long-running operations.
 | Subscription | Personal only. Never corporate. | Keep work and personal fully separate. |
 | Language | Go | Single static binary, fast cold start, Azure SDK pollers fit long-running ops. |
 | MCP | Official Go SDK, Streamable HTTP, **stateless** + JSON responses | Survives restarts and scale-to-zero with no session state. |
-| Image build | **ACR Tasks (`az acr build`)** + multi-stage Dockerfile (official `golang` → `gcr.io/distroless/static:nonroot`) | Builds in Azure: no local Docker/Go/ko. Same mechanism the agent can use later to build images on the fly. Free tier: 6,000 build-seconds/month. |
+| Image build | **ACR Tasks** + multi-stage Dockerfile (official `golang` → `gcr.io/distroless/static:nonroot`) | Builds in Azure: no local Docker/Go/ko. `az acr build` for the server's own image; the Azure SDK (`scheduleRun`) for agent-triggered builds in Milestone 1. Same mechanism the agent uses to build images on the fly. Free tier: 6,000 build-seconds/month. |
 | Registry | ACR Basic (~$5/mo) | Managed-identity pulls (AcrPull), no registry secrets. |
 | Runtime | Container Apps, consumption, scale to zero, 0.25 vCPU / 0.5 GiB | Effectively $0 within the monthly free grant. |
 | Identity | User-assigned managed identity | AcrPull on ACR; Contributor on `rg-<prefix>-sandbox` only (never Owner, never on the host RG). |
 | Auth (v0) | Bearer token in a Container Apps secret | Simple start; revisit OAuth/Entra if a client needs it. |
 | Agent / UI | Foundry Agent Service + playground (primary); Antigravity (secondary); Chainlit only if the playground falls short | Only the MCP server is custom code. |
-| Azure calls (later) | Azure SDK for Go, not the `az` CLI | Typed results, managed identity, LRO pollers; keeps the image tiny. |
+| Azure calls | Azure SDK for Go, not the `az` CLI | Typed results, managed identity, LRO pollers; keeps the image tiny. Implemented in Milestone 1 (armappcontainers, armcontainerregistry, azcontainerregistry, azquery). One exception: `build_image_from_repo` schedules the run with a direct ARM `scheduleRun` POST via the SDK pipeline, because the generated poller hides the initial response and the run ID is needed synchronously to return a `job_id`. |
 | Budget | $75/month total for the playground; LLM client costs are separate | Set a subscription budget with alerts at 50/80/100% + forecast. |
 
 ## Resource layout
@@ -39,13 +39,118 @@ Tools: `echo`, `wait`. Checks:
 4. Approval: with approval required, the playground prompts before `wait` runs.
 5. Cold start: first call after scale-to-zero succeeds (or retry is clean).
 
-## Milestone 1 — container tools (next)
-Job pattern for long-running operations:
-`start_job` → `wait_job(job_id, 45s)` → `get_job`, backed by Azure SDK pollers and ARM state
-so a job survives the server scaling to zero.
+## Milestone 1 — container tools (implemented, not yet live-verified)
+Implemented in code (uncommitted working tree, Dec 9, 2026); `go vet` + `go build`
+pass and the server was smoke-tested locally. Live Azure verification still
+needs TJ's deployed env — see "Still to verify" below.
 
-Candidate tools: `list_apps`, `list_images`, `deploy_app(image@digest)`, `list_revisions`,
-`get_logs`, `scale_app`, `delete_app`. Approval required on `deploy_app`, `scale_app`, `delete_app`.
+Job pattern for long-running operations:
+`build_image_from_repo` returns a `job_id` immediately → `wait_job(job_id, 45s)`
+→ `get_job`, backed by the ACR run resource in Azure (not in-memory state),
+so a job survives the server scaling to zero. `swap_image` blocks until the
+new revision is healthy (max 5 min) because a swap must be verified before
+the agent moves on; on failure it reactivates the old revision.
+
+### Tools added
+
+| Tool | Inputs | Outputs / behaviour |
+|---|---|---|
+| `list_apps` | — | All Container Apps in the sandbox RG only: name, URL, provisioning state, current image, latest revision, replicas, CPU/memory, min/max replicas |
+| `get_app` | `app` | One app's status, URL, current revision/image, ingress, replicas, scale, env var **names only** (never values) |
+| `get_app_images` | `app` | Current image (tag + digest) + previous images from revision history, newest first, with revision name, active/traffic weight, health, created time |
+| `swap_image` | `app`, `image` (repo:tag or repo@sha256:…) **or** `rollback_to_revision` | Resolves tag → digest via ACR, PATCHes the live template with the digest-pinned image + new revision suffix, waits for the revision to go healthy, shifts 100% traffic to it in Multiple-revisions mode. Old revision is kept; on failure the old revision is reactivated. Rollback path reactivates a previous revision. |
+| `tag_image` | `repository`, `source_tag` or `source_digest`, `new_tag` | Server-side retag in ACR (ARM ImportImage, no Docker). Returns repo, tag, digest, created time |
+| `build_image_from_repo` | `repo_url` (public GitHub), `ref` (default `main`), `dockerfile` (default `Dockerfile`), `context` (must be `.`), `repository`, `tag` (**required**) | Schedules an ACR Task build via the Azure SDK (direct ARM `scheduleRun` call, so the run ID is returned synchronously). Returns `job_id` + image immediately; digest appears in `get_job` once the build succeeds |
+| `get_job` | `job_id` | ACR run status, terminal or not, output images (tag + digest), created/finished times |
+| `wait_job` | `job_id`, `timeout_seconds` (5–300, default 45) | Polls the ACR run until terminal or timeout; returns the job status + `timed_out` |
+| `get_logs` | `app`, `revision?`, `tail` (default 50), `since_minutes` (default 60) | Console lines from `ContainerAppConsoleLogs` in Log Analytics, chronological order. Needs `AZURE_LOG_ANALYTICS_WORKSPACE_ID` |
+
+### Tag rule (TJ, Dec 9, 2026 — hard rule)
+Every image, first or new, must always have a tag so it can be tracked.
+- `build_image_from_repo` requires a non-empty, versioned tag; `latest` is rejected.
+- `tag_image` rejects `latest` as the new tag.
+- `swap_image` rejects the `latest` tag, and a digest-only image is looked up
+  in ACR first: if it has no tag, the swap is refused with "run tag_image first".
+- What actually runs is always digest-pinned; the tag is what makes it trackable.
+
+### Custom domains (added Dec 10, 2026 — implemented, not yet live-verified)
+Three tools in `cmd/server/tools_domains.go`, following the same
+job/status pattern as the build tools: the mutating call returns
+immediately, the status tool is what you poll, because certificate
+issuance takes minutes.
+
+| Tool | Inputs | Outputs / behaviour |
+|---|---|---|
+| `get_domain_verification_id` | `app`, `domain` | The app's `properties.customDomainVerificationId` (per-app, same value `az containerapp show --query properties.customDomainVerificationId` returns) plus the exact DNS records to create: TXT `asuid.<domain>` = verification id, and CNAME `<domain>` -> app FQDN (subdomain) or A `@` -> environment static IP (apex). Also reports whether Azure already sees the DNS (`ListCustomHostNameAnalysis`) and whether ingress is external. Read-only. |
+| `bind_custom_domain` | `app`, `domain`, `certificate_mode` (`managed` default / `byo` / `none`), `certificate_id` (byo only), `validation_method` (CNAME default for subdomains, HTTP for apex), `wait_seconds` (0–300, default 0) | Fails fast if Azure cannot see the DNS records yet, naming the exact records to create. `managed`: creates a free managed certificate in the environment, then PATCHes the app's ingress customDomains (SNI if the cert is already Succeeded, otherwise Disabled for now). `byo`: verifies the given environment certificate exists, then binds it SNI. `none`: Disabled binding, no TLS. Returns immediately by default (`bound_pending_certificate`); with `wait_seconds` it waits for the cert to finish issuing and flips the binding to SNI. Idempotent — call it again to attach a certificate that has since been issued. |
+| `get_domain_status` | `app`, `domain`, `wait_seconds` (0–300, default 0) | Read-only: `not_bound` / `dns_pending` / `certificate_pending` / `secured` / `failed` / `bound_no_tls`, with binding type, certificate kind (managed/byo), provisioning state, subject/expiry, and the DNS verification Azure can see. With `wait_seconds` it polls until `secured` or `failed` (it does not wait on `not_bound`/`dns_pending`/`bound_no_tls` — those need the agent to act). It never mutates anything. |
+
+SDK limits (armappcontainers v1.1.0, ARM api-version 2022-03-01):
+- `BindingType` is only `Disabled` / `SniEnabled` — no `Auto`
+  (2025-07-01). This SDK also has no typed ManagedCertificate
+  client, so the managed certificate is created with a direct ARM REST
+  call (PUT `.../managedEnvironments/{env}/managedCertificates/{name}`,
+  api-version `2024-03-01`, same direct-pipeline pattern as
+  `scheduleRun` in `tools_images.go`). If live Azure rejects that
+  api-version, `bind_custom_domain` leaves the hostname bound with
+  TLS disabled and returns the exact `az containerapp hostname bind`
+  fallback instead of failing silently.
+- Permissions: the MCP identity has Contributor on the sandbox RG
+  only (setup.ps1). Reading the app and PATCHing its ingress works
+  there, but the environment and its managed certificates live in the
+  HOST RG, so creating a managed certificate or reading the
+  environment's static IP needs the identity to also have access
+  there. A 403 on those calls means: grant the identity a role on the
+  managed environment (e.g. Contributor on the environment resource)
+  and retry. `get_domain_verification_id` still returns the
+  verification id and DNS records when the environment read fails —
+  only the static IP (apex A record) is missing.
+
+Approval required (Foundry playground) on: `swap_image`, `tag_image`,
+`build_image_from_repo`, `bind_custom_domain` (all mutating).
+Read-only: `list_apps`, `get_app`, `get_app_images`, `get_job`,
+`wait_job`, `get_logs`, `get_domain_verification_id`,
+`get_domain_status`.
+
+### Config (env vars, no hardcoded subscription/RG/registry)
+Required: `AZURE_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`,
+`AZURE_ACR_NAME`, `AZURE_ACR_RESOURCE_GROUP` (host RG — the registry lives
+there, not in the sandbox RG). Optional: `AZURE_CLIENT_ID` (managed identity
+client ID, needed when the app has a user-assigned identity),
+`AZURE_LOG_ANALYTICS_WORKSPACE_ID` (`get_logs` only),
+`AZURE_CONTAINERAPPS_ENVIRONMENT` (reserved for a future `create_app`).
+If Azure env is missing, the new tools return an error naming the missing
+variable(s); `echo`/`wait`/`healthz` keep working without any Azure config.
+Auth is `DefaultAzureCredential` (managed identity in Azure; Azure CLI /
+env credentials locally).
+
+### Not yet done (deliberately out of this change)
+- `create_app` / `delete_app` / `scale_app` / `list_images` — next slice.
+  (`swap_image` covers the deploy-an-image-to-an-existing-app case.)
+- Private GitHub repos for `build_image_from_repo` (needs a stored token).
+- `deploy.ps1` does not yet set the Azure env vars on the Container App —
+  set them manually (see README) or wire `deploy.ps1` to them.
+
+### Still to verify (needs TJ's deployed env)
+1. Set the env vars on `ca-<prefix>-mcp` (see README), redeploy.
+2. `tools/call list_apps` returns the sandbox apps (empty list is fine if none exist yet).
+3. `build_image_from_repo` on a small public repo → `wait_job` → `Succeeded` with a digest.
+4. `swap_image` on a test app → new revision healthy, old revision still listed by `get_app_images`.
+5. `tag_image` + `get_logs` against a real app.
+6. Custom domains, on a test app with a subdomain you control:
+   a. `get_domain_verification_id` returns a verification id and the
+      CNAME + TXT records; create them at your DNS provider.
+   b. `bind_custom_domain` (managed) — check it fails fast with the
+      exact records before DNS propagates, then succeeds after; if
+      the managed-certificate PUT (api-version 2024-03-01) is
+      rejected, note Azure's error — the next version to try is
+      2025-07-01, and the CLI fallback is in the error message.
+   c. `get_domain_status` → `certificate_pending` while DigiCert
+      issues, then `secured`; `https://<domain>` serves the app.
+   d. If any environment/managed-certificate call comes back 403,
+      grant the MCP identity a role on the managed environment (see
+      "Permissions" under Custom domains above) and retry — that is
+      expected, not a code bug, until setup.ps1 grants it.
 
 ## Lessons learned (milestone 0)
 - **ko in Cloud Shell was abandoned.** Cloud Shell ships *Microsoft's* build of Go (`/usr/lib/golang`,
