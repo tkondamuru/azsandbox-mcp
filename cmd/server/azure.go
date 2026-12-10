@@ -45,9 +45,31 @@ type azureConfig struct {
 	ACRResourceGrp string // host RG: where setup.ps1 created the registry
 	WorkspaceID    string // optional; get_logs only
 	EnvName        string // optional; reserved for a future create_app
+	// ProtectedRepos are ACR repositories the agent must never write to
+	// (tag_image / build_image_from_repo). The MCP server's own image lives
+	// in the same registry as the sandbox images, so it is protected by
+	// default. AZURE_PROTECTED_REPOSITORIES (comma-separated) overrides it.
+	ProtectedRepos []string
 }
 
 func (c *azureConfig) acrLoginServer() string { return c.ACRName + ".azurecr.io" }
+
+// acrResourceID is the registry's ARM resource id (used as the import source
+// so tag_image copies within this registry, never from Docker Hub).
+func (c *azureConfig) acrResourceID() string {
+	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.ContainerRegistry/registries/%s",
+		c.SubscriptionID, c.ACRResourceGrp, c.ACRName)
+}
+
+// checkWritableRepo refuses writes to a protected repository.
+func (c *azureConfig) checkWritableRepo(repo string) error {
+	for _, p := range c.ProtectedRepos {
+		if strings.EqualFold(p, repo) {
+			return fmt.Errorf("repository %q is protected (it holds this MCP server's own image): the agent may not build or tag into it — use a different repository name", repo)
+		}
+	}
+	return nil
+}
 
 func loadAzureConfig(getenv func(string) string) (*azureConfig, error) {
 	cfg := &azureConfig{
@@ -57,6 +79,15 @@ func loadAzureConfig(getenv func(string) string) (*azureConfig, error) {
 		ACRResourceGrp: strings.TrimSpace(getenv("AZURE_ACR_RESOURCE_GROUP")),
 		WorkspaceID:    strings.TrimSpace(getenv("AZURE_LOG_ANALYTICS_WORKSPACE_ID")),
 		EnvName:        strings.TrimSpace(getenv("AZURE_CONTAINERAPPS_ENVIRONMENT")),
+	}
+	protected := strings.TrimSpace(getenv("AZURE_PROTECTED_REPOSITORIES"))
+	if protected == "" {
+		protected = "azsandbox-mcp"
+	}
+	for _, r := range strings.Split(protected, ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			cfg.ProtectedRepos = append(cfg.ProtectedRepos, r)
+		}
 	}
 	var missing []string
 	if cfg.SubscriptionID == "" {
@@ -70,6 +101,12 @@ func loadAzureConfig(getenv func(string) string) (*azureConfig, error) {
 	}
 	if cfg.ACRResourceGrp == "" {
 		missing = append(missing, "AZURE_ACR_RESOURCE_GROUP")
+	}
+	// Inside Container Apps (CONTAINER_APP_NAME is set by the platform) the
+	// only identity is user-assigned, and DefaultAzureCredential cannot pick
+	// it without its client id — so there it is required, not optional.
+	if getenv("CONTAINER_APP_NAME") != "" && strings.TrimSpace(getenv("AZURE_CLIENT_ID")) == "" {
+		missing = append(missing, "AZURE_CLIENT_ID")
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("Azure is not configured: missing environment variable(s): %s", strings.Join(missing, ", "))
@@ -395,9 +432,11 @@ func (c *azureClients) resolveTagToDigest(ctx context.Context, repo, tag string)
 	return *resp.Tag.Digest, nil
 }
 
-// tagsForDigest returns every tag in ACR that points at the given digest,
-// newest first. Used when an agent hands us a digest-only image: if the
-// digest has no tag, the tag rule says we must not deploy it untagged.
+// tagsForDigest returns every tag in ACR that points at the given digest.
+// Used when an agent hands us a digest-only image: if the digest has no tag,
+// the tag rule says we must not deploy it untagged. The tag listing already
+// carries each tag's digest, so this is one paged list call per repository
+// (with a per-tag lookup only as a fallback if a digest is missing).
 func (c *azureClients) tagsForDigest(ctx context.Context, repo, digest string) ([]string, error) {
 	acr, err := c.acrClient()
 	if err != nil {
@@ -406,29 +445,27 @@ func (c *azureClients) tagsForDigest(ctx context.Context, repo, digest string) (
 	var tags []string
 	pager := acr.NewListTagsPager(repo, nil)
 	checked := 0
-	for pager.More() {
+	for pager.More() && checked < 500 {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("could not list tags for %s in ACR: %w", repo, err)
 		}
 		for _, t := range page.Tags {
-			if t.Name == nil {
+			if t == nil || t.Name == nil {
 				continue
 			}
 			checked++
-			if checked > 200 {
-				break
+			d := strVal(t.Digest)
+			if d == "" {
+				props, err := acr.GetTagProperties(ctx, repo, *t.Name, nil)
+				if err != nil || props.Tag == nil {
+					continue
+				}
+				d = strVal(props.Tag.Digest)
 			}
-			props, err := acr.GetTagProperties(ctx, repo, *t.Name, nil)
-			if err != nil {
-				continue
-			}
-			if props.Tag != nil && props.Tag.Digest != nil && *props.Tag.Digest == digest {
+			if d == digest {
 				tags = append(tags, *t.Name)
 			}
-		}
-		if checked > 200 {
-			break
 		}
 	}
 	return tags, nil

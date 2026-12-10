@@ -35,23 +35,19 @@ identity, and saves names + a generated bearer token to `.azsandbox.local.json` 
 ```
 
 ## Milestone 1 — container tools: configure, deploy, test
-The container tools need Azure config as Container App env vars (in addition
-to `MCP_TOKEN`). `deploy.ps1` does not set these yet — set them once from
-`.azsandbox.local.json` (values in brackets are its field names):
+One-time (existing setups — new setups get this from `setup.ps1`): grant the
+server's identity the narrow roles the container tools need (registry tasks
++ import, the Container Apps environment, the Log Analytics workspace):
 
 ```powershell
-az containerapp update -g <hostRg> -n <appName> --set-env-vars `
-  "AZURE_SUBSCRIPTION_ID=<subscriptionId>" `
-  "AZURE_SANDBOX_RESOURCE_GROUP=<sandboxRg>" `
-  "AZURE_ACR_NAME=<acrName>" `
-  "AZURE_ACR_RESOURCE_GROUP=<hostRg>" `
-  "AZURE_CLIENT_ID=$(az identity show --ids <identityId> --query clientId -o tsv)" `
-  "AZURE_LOG_ANALYTICS_WORKSPACE_ID=$(az containerapp env show -g <hostRg> -n <envName> --query properties.appLogsConfiguration.logAnalyticsConfiguration.customerId -o tsv)"
+./deploy/grant-roles.ps1     # safe to re-run
 ```
-`AZURE_CLIENT_ID` is the managed identity's client ID (needed for
-`DefaultAzureCredential` to pick the user-assigned identity);
-`AZURE_LOG_ANALYTICS_WORKSPACE_ID` is only needed for `get_logs`.
-Then redeploy as usual (`./deploy/deploy.ps1`) and test:
+
+`deploy.ps1` sets all the Azure config the tools need as Container App env
+vars on every deploy (`AZURE_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`,
+`AZURE_ACR_NAME`, `AZURE_ACR_RESOURCE_GROUP`, `AZURE_CLIENT_ID`,
+`AZURE_LOG_ANALYTICS_WORKSPACE_ID`, `AZURE_CONTAINERAPPS_ENVIRONMENT`,
+`AZURE_PROTECTED_REPOSITORIES`) — no manual step. Then test:
 
 1. `tools/call list_apps` — should list the sandbox apps (empty is fine if none exist yet).
 2. `build_image_from_repo` on a small public repo with a versioned tag, then `wait_job` until `Succeeded` — `get_job` reports the digest.
@@ -76,11 +72,9 @@ container tools return a clear error naming the missing env var(s).
    It is read-only — call `bind_custom_domain` again to flip a pending
    binding to SNI once the certificate is ready.
 
-One permission gotcha: the MCP identity only has Contributor on the
-sandbox resource group, but the environment and its managed certificates
-live in the host resource group. If a domain call comes back 403, grant
-the identity a role on the managed environment and retry — see
-[docs/design.md](docs/design.md) ("Custom domains").
+Permissions for the domain tools (Contributor on the managed environment)
+come from `grant-roles.ps1`. Any DNS provider works, including Cloudflare,
+as long as the CNAME is **DNS only** (grey cloud), not proxied.
 
 ## Connect a client
 - **URL:** `https://<app-fqdn>/mcp`

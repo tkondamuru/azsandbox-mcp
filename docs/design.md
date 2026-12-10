@@ -63,7 +63,7 @@ the agent moves on; on failure it reactivates the old revision.
 | `build_image_from_repo` | `repo_url` (public GitHub), `ref` (default `main`), `dockerfile` (default `Dockerfile`), `context` (must be `.`), `repository`, `tag` (**required**) | Schedules an ACR Task build via the Azure SDK (direct ARM `scheduleRun` call, so the run ID is returned synchronously). Returns `job_id` + image immediately; digest appears in `get_job` once the build succeeds |
 | `get_job` | `job_id` | ACR run status, terminal or not, output images (tag + digest), created/finished times |
 | `wait_job` | `job_id`, `timeout_seconds` (5–300, default 45) | Polls the ACR run until terminal or timeout; returns the job status + `timed_out` |
-| `get_logs` | `app`, `revision?`, `tail` (default 50), `since_minutes` (default 60) | Console lines from `ContainerAppConsoleLogs` in Log Analytics, chronological order. Needs `AZURE_LOG_ANALYTICS_WORKSPACE_ID` |
+| `get_logs` | `app`, `revision?`, `tail` (default 50), `since_minutes` (default 60) | Console lines from `ContainerAppConsoleLogs_CL` in Log Analytics, chronological order. Needs `AZURE_LOG_ANALYTICS_WORKSPACE_ID` |
 
 ### Tag rule (TJ, Dec 9, 2026 — hard rule)
 Every image, first or new, must always have a tag so it can be tracked.
@@ -115,8 +115,12 @@ Read-only: `list_apps`, `get_app`, `get_app_images`, `get_job`,
 ### Config (env vars, no hardcoded subscription/RG/registry)
 Required: `AZURE_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`,
 `AZURE_ACR_NAME`, `AZURE_ACR_RESOURCE_GROUP` (host RG — the registry lives
-there, not in the sandbox RG). Optional: `AZURE_CLIENT_ID` (managed identity
-client ID, needed when the app has a user-assigned identity),
+there, not in the sandbox RG), and inside Container Apps `AZURE_CLIENT_ID`
+(the user-assigned identity's client ID; without it DefaultAzureCredential
+cannot find the identity). All are set by `deploy.ps1`. Optional:
+`AZURE_PROTECTED_REPOSITORIES` (comma-separated ACR repos the agent may not
+tag or build into; default `azsandbox-mcp`, the server's own image —
+one registry is shared by the server and the sandbox, so this guards it),
 `AZURE_LOG_ANALYTICS_WORKSPACE_ID` (`get_logs` only),
 `AZURE_CONTAINERAPPS_ENVIRONMENT` (reserved for a future `create_app`).
 If Azure env is missing, the new tools return an error naming the missing
@@ -128,8 +132,8 @@ env credentials locally).
 - `create_app` / `delete_app` / `scale_app` / `list_images` — next slice.
   (`swap_image` covers the deploy-an-image-to-an-existing-app case.)
 - Private GitHub repos for `build_image_from_repo` (needs a stored token).
-- `deploy.ps1` does not yet set the Azure env vars on the Container App —
-  set them manually (see README) or wire `deploy.ps1` to them.
+- `swap_image` still blocks (up to ~8 min worst case) inside one tool call;
+  making it async (job_id + poll, like builds) is the next improvement.
 
 ### Still to verify (needs TJ's deployed env)
 1. Set the env vars on `ca-<prefix>-mcp` (see README), redeploy.
@@ -162,3 +166,25 @@ env credentials locally).
   `go.mod`/`go.sum` once. Commit and push often; GitHub is the source of truth.
 - **Debugging a crash-looping app**: `az containerapp logs show --type system` (platform events) and
   `--type console` (app output); exit code 1 = our `log.Fatal`, exit 2 = Go panic.
+
+## Review fixes (milestone 1)
+- **Permissions:** `deploy/grant-roles.ps1` grants the identity, each scoped
+  to one resource: *Container Registry Tasks Contributor* + *Container
+  Registry Data Importer and Data Reader* on the registry (falls back to
+  Contributor on the registry if those roles are missing), *Contributor* on
+  the Container Apps environment, *Log Analytics Reader* on the workspace.
+  Narrow roles on purpose: Contributor on the registry could delete it.
+- **One shared registry**, not two: the server image and sandbox images are
+  separate repositories in `<acr>`; `AZURE_PROTECTED_REPOSITORIES` stops the
+  agent from tagging/building into the server's repository.
+- **tag_image** imports from this registry's resource id (without it the
+  import source defaults to Docker Hub).
+- **get_logs** queries `ContainerAppConsoleLogs_CL` (the `_s` columns belong
+  to that table, not `ContainerAppConsoleLogs`).
+- **swap_image**: restore-on-failure runs on a context detached from the MCP
+  request (a client disconnect can no longer cancel the rollback); shorter
+  revision suffix (tag ≤16 chars + base-36 time); in Single revision mode a
+  rollback redeploys the old revision's image as a new revision (reactivating
+  an old revision does not route traffic there in Single mode).
+- **bind_custom_domain** adds the hostname (TLS disabled) before requesting
+  the managed certificate, matching `az containerapp hostname bind`.

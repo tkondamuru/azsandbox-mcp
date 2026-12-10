@@ -74,13 +74,21 @@ func tagImage(ctx context.Context, req *mcp.CallToolRequest, in TagImageIn) (*mc
 	if err != nil {
 		return nil, TagImageOut{}, err
 	}
+	if err := clients.cfg.checkWritableRepo(in.Repository); err != nil {
+		return nil, TagImageOut{}, err
+	}
 	registriesClient, err := clients.registriesClient()
 	if err != nil {
 		return nil, TagImageOut{}, err
 	}
 	poller, err := registriesClient.BeginImportImage(ctx, clients.cfg.ACRResourceGrp, clients.cfg.ACRName,
 		armcontainerregistry.ImportImageParameters{
-			Source:     &armcontainerregistry.ImportSource{SourceImage: to.Ptr(source)},
+			// ResourceID = this registry: copy within our own ACR. Without it
+			// the import source defaults to Docker Hub.
+			Source: &armcontainerregistry.ImportSource{
+				ResourceID:  to.Ptr(clients.cfg.acrResourceID()),
+				SourceImage: to.Ptr(source),
+			},
 			Mode:       to.Ptr(armcontainerregistry.ImportModeForce),
 			TargetTags: []*string{to.Ptr(in.Repository + ":" + in.NewTag)},
 		}, nil)
@@ -171,6 +179,9 @@ func buildImageFromRepo(ctx context.Context, req *mcp.CallToolRequest, in BuildI
 
 	clients, err := getAzureClients(os.Getenv)
 	if err != nil {
+		return nil, BuildImageOut{}, err
+	}
+	if err := clients.cfg.checkWritableRepo(in.Repository); err != nil {
 		return nil, BuildImageOut{}, err
 	}
 

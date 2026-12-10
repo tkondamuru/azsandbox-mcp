@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -351,17 +352,23 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 	if err != nil {
 		return nil, SwapImageOut{}, fmt.Errorf("could not get app %q in %s: %w", in.App, clients.cfg.SandboxRG, err)
 	}
+	if appResp.Properties == nil {
+		return nil, SwapImageOut{}, fmt.Errorf("app %q has no properties to update", in.App)
+	}
 	oldImage := currentAppImage(&appResp.ContainerApp)
 	oldRef := parseStoredImage(oldImage)
 	oldRevision := strVal(appResp.Properties.LatestRevisionName)
 	url := ""
-	if appResp.Properties != nil && appResp.Properties.Configuration != nil && appResp.Properties.Configuration.Ingress != nil {
+	if appResp.Properties.Configuration != nil && appResp.Properties.Configuration.Ingress != nil {
 		if fqdn := strVal(appResp.Properties.Configuration.Ingress.Fqdn); fqdn != "" {
 			url = "https://" + fqdn
 		}
 	}
+	multipleMode := appResp.Properties.Configuration != nil &&
+		appResp.Properties.Configuration.ActiveRevisionsMode != nil &&
+		strings.EqualFold(string(*appResp.Properties.Configuration.ActiveRevisionsMode), "Multiple")
 
-	// --- rollback path: reactivate a previous revision, deploy nothing new.
+	// --- rollback path -------------------------------------------------------
 	if in.RollbackToRevision != "" {
 		if in.Image != "" {
 			return nil, SwapImageOut{}, fmt.Errorf("give either image or rollback_to_revision, not both")
@@ -370,27 +377,51 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 		if err != nil {
 			return nil, SwapImageOut{}, fmt.Errorf("revision %q not found for app %q: %w", in.RollbackToRevision, in.App, err)
 		}
-		newImage := ""
-		newRef := imageRef{}
-		if revResp.Properties != nil && revResp.Properties.Template != nil && len(revResp.Properties.Template.Containers) > 0 {
-			newImage = strVal(revResp.Properties.Template.Containers[0].Image)
-			newRef = parseStoredImage(newImage)
+		rollbackImage := ""
+		if revResp.Properties != nil && revResp.Properties.Template != nil && len(revResp.Properties.Template.Containers) > 0 && revResp.Properties.Template.Containers[0] != nil {
+			rollbackImage = strVal(revResp.Properties.Template.Containers[0].Image)
 		}
-		if _, err := revisionsClient.ActivateRevision(ctx, clients.cfg.SandboxRG, in.App, in.RollbackToRevision, nil); err != nil {
-			return nil, SwapImageOut{}, fmt.Errorf("could not activate revision %q: %w", in.RollbackToRevision, err)
-		}
-		if err := clients.ensureRevisionTraffic(ctx, in.App, in.RollbackToRevision); err != nil {
-			return nil, SwapImageOut{}, fmt.Errorf("revision %q activated but traffic could not be shifted to it (old revision may still serve traffic): %w", in.RollbackToRevision, err)
-		}
-		return nil, SwapImageOut{
+		rollbackRef := parseStoredImage(rollbackImage)
+		out := SwapImageOut{
 			App: in.App, URL: url,
 			OldImage: oldImage, OldTag: oldRef.Tag, OldDigest: oldRef.Digest, OldRevision: oldRevision,
-			NewImage: newImage, NewTag: newRef.Tag, NewDigest: newRef.Digest, NewRevision: in.RollbackToRevision,
-			RolledBack: true, Status: "rolled back: previous revision reactivated, old revision kept",
-		}, nil
+			NewImage: rollbackImage, NewTag: rollbackRef.Tag, NewDigest: rollbackRef.Digest,
+			RolledBack: true,
+		}
+
+		if multipleMode {
+			// Multiple mode: reactivate the old revision and give it 100% traffic.
+			if _, err := revisionsClient.ActivateRevision(ctx, clients.cfg.SandboxRG, in.App, in.RollbackToRevision, nil); err != nil {
+				return nil, SwapImageOut{}, fmt.Errorf("could not activate revision %q: %w", in.RollbackToRevision, err)
+			}
+			if err := clients.ensureRevisionTraffic(ctx, in.App, in.RollbackToRevision); err != nil {
+				return nil, SwapImageOut{}, fmt.Errorf("revision %q activated but traffic could not be shifted to it (old revision may still serve traffic): %w", in.RollbackToRevision, err)
+			}
+			out.NewRevision = in.RollbackToRevision
+			out.Status = "rolled back: previous revision reactivated and given 100% traffic"
+			return nil, out, nil
+		}
+
+		// Single mode: traffic always follows the latest revision, so
+		// reactivating an old one does not route traffic to it. Roll back by
+		// rolling the old revision's image out as a NEW revision instead.
+		if rollbackImage == "" {
+			return nil, SwapImageOut{}, fmt.Errorf("revision %q has no container image to roll back to", in.RollbackToRevision)
+		}
+		suffixTag := rollbackRef.Tag
+		if suffixTag == "" {
+			suffixTag = "rollback"
+		}
+		newRevision, newRevURL, err := clients.rolloutImage(ctx, appResp.ContainerApp, in.App, rollbackImage, suffixTag, oldRevision)
+		if err != nil {
+			return nil, SwapImageOut{}, err
+		}
+		out.NewRevision, out.NewRevisionURL = newRevision, newRevURL
+		out.Status = "rolled back: the image of revision " + in.RollbackToRevision + " was redeployed as a new revision (single revision mode)"
+		return nil, out, nil
 	}
 
-	// --- deploy path: resolve to a digest first, always.
+	// --- deploy path: resolve to a digest first, always. --------------------
 	if strings.TrimSpace(in.Image) == "" {
 		return nil, SwapImageOut{}, fmt.Errorf("image is required unless rollback_to_revision is given")
 	}
@@ -418,67 +449,9 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 	}
 	newImage := ref.String(clients.cfg.acrLoginServer())
 
-	// PATCH the full template (fetched live, image changed, revision suffix
-	// bumped so a new revision is created). Secrets are stripped from the
-	// PATCH body so they are preserved as-is; the merge-patch only changes
-	// what we send. Env vars, resources, probes and scale come from the
-	// live app, so nothing else about the app changes.
-	envelope := appResp.ContainerApp
-	if envelope.Properties == nil {
-		return nil, SwapImageOut{}, fmt.Errorf("app %q has no properties to update", in.App)
-	}
-	if envelope.Properties.Template == nil || len(envelope.Properties.Template.Containers) == 0 || envelope.Properties.Template.Containers[0] == nil {
-		return nil, SwapImageOut{}, fmt.Errorf("app %q has no container template to update", in.App)
-	}
-	envelope.Properties.Template.Containers[0].Image = to.Ptr(newImage)
-	envelope.Properties.Template.RevisionSuffix = to.Ptr(revisionSuffix(ref.Tag))
-	if envelope.Properties.Configuration != nil {
-		envelope.Properties.Configuration.Secrets = nil
-	}
-
-	updateCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	poller, err := appsClient.BeginUpdate(updateCtx, clients.cfg.SandboxRG, in.App, envelope, nil)
+	newRevision, newRevURL, err := clients.rolloutImage(ctx, appResp.ContainerApp, in.App, newImage, ref.Tag, oldRevision)
 	if err != nil {
-		return nil, SwapImageOut{}, fmt.Errorf("could not start image swap for app %q: %w", in.App, err)
-	}
-	if _, err := poller.PollUntilDone(updateCtx, nil); err != nil {
-		return nil, SwapImageOut{}, fmt.Errorf("image swap for app %q did not complete (old revision %q is still active): %w", in.App, oldRevision, err)
-	}
-	// PATCH returns no body, so re-read the app for the new revision name.
-	updatedResp, err := appsClient.Get(ctx, clients.cfg.SandboxRG, in.App, nil)
-	if err != nil {
-		return nil, SwapImageOut{}, fmt.Errorf("image swap for app %q completed but the app could not be re-read to find the new revision: %w", in.App, err)
-	}
-	newRevision := ""
-	if updatedResp.Properties != nil {
-		newRevision = strVal(updatedResp.Properties.LatestRevisionName)
-	}
-	if newRevision == "" || newRevision == oldRevision {
-		return nil, SwapImageOut{}, fmt.Errorf("image swap for app %q completed but no new revision appeared (latest is still %q); check get_app_images before retrying", in.App, oldRevision)
-	}
-
-	// Wait until the new revision reports healthy, then make sure it is the
-	// one serving traffic. On failure, reactivate the old revision and
-	// report — never leave a broken revision as the live one.
-	healthy, healthErr := waitRevisionHealthy(ctx, clients, in.App, newRevision, 3*time.Minute)
-	if !healthy {
-		_, _ = revisionsClient.ActivateRevision(ctx, clients.cfg.SandboxRG, in.App, oldRevision, nil)
-		_ = clients.ensureRevisionTraffic(ctx, in.App, oldRevision)
-		return nil, SwapImageOut{}, fmt.Errorf("new revision %q did not become healthy (%v); old revision %q was reactivated", newRevision, healthErr, oldRevision)
-	}
-	if err := clients.ensureRevisionTraffic(ctx, in.App, newRevision); err != nil {
-		_, _ = revisionsClient.ActivateRevision(ctx, clients.cfg.SandboxRG, in.App, oldRevision, nil)
-		_ = clients.ensureRevisionTraffic(ctx, in.App, oldRevision)
-		return nil, SwapImageOut{}, fmt.Errorf("new revision %q is healthy but traffic could not be shifted to it (%v); old revision %q was reactivated", newRevision, err, oldRevision)
-	}
-
-	newRevURL := ""
-	if rev, err := revisionsClient.GetRevision(ctx, clients.cfg.SandboxRG, in.App, newRevision, nil); err == nil && rev.Properties != nil {
-		newRevURL = strVal(rev.Properties.Fqdn)
-		if newRevURL != "" {
-			newRevURL = "https://" + newRevURL
-		}
+		return nil, SwapImageOut{}, err
 	}
 	return nil, SwapImageOut{
 		App: in.App, URL: url,
@@ -488,6 +461,89 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 	}, nil
 }
 
+// rolloutImage PATCHes the app's template to a new image (creating a new
+// revision), waits for it to be healthy and serving, and on any failure
+// restores the old revision. Cleanup uses a context detached from the MCP
+// request, so a client disconnect or timeout cannot cancel the restore and
+// leave the app half-swapped.
+func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.ContainerApp, app, image, suffixTag, oldRevision string) (newRevision, newRevURL string, err error) {
+	appsClient, err := c.appsClient()
+	if err != nil {
+		return "", "", err
+	}
+	revisionsClient, err := c.revisionsClient()
+	if err != nil {
+		return "", "", err
+	}
+
+	// PATCH the full template (fetched live, image changed, revision suffix
+	// bumped so a new revision is created). Secrets are stripped from the
+	// PATCH body so they are preserved as-is; the merge-patch only changes
+	// what we send. Env vars, resources, probes and scale come from the
+	// live app, so nothing else about the app changes.
+	envelope := live
+	if envelope.Properties == nil || envelope.Properties.Template == nil || len(envelope.Properties.Template.Containers) == 0 || envelope.Properties.Template.Containers[0] == nil {
+		return "", "", fmt.Errorf("app %q has no container template to update", app)
+	}
+	envelope.Properties.Template.Containers[0].Image = to.Ptr(image)
+	envelope.Properties.Template.RevisionSuffix = to.Ptr(revisionSuffix(suffixTag))
+	if envelope.Properties.Configuration != nil {
+		envelope.Properties.Configuration.Secrets = nil
+	}
+
+	restore := func() {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
+		defer cancel()
+		if oldRevision != "" {
+			_, _ = revisionsClient.ActivateRevision(cctx, c.cfg.SandboxRG, app, oldRevision, nil)
+			_ = c.ensureRevisionTraffic(cctx, app, oldRevision)
+		}
+	}
+
+	updateCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	poller, err := appsClient.BeginUpdate(updateCtx, c.cfg.SandboxRG, app, envelope, nil)
+	if err != nil {
+		return "", "", fmt.Errorf("could not start image swap for app %q: %w", app, err)
+	}
+	if _, err := poller.PollUntilDone(updateCtx, nil); err != nil {
+		restore()
+		return "", "", fmt.Errorf("image swap for app %q did not complete (old revision %q was kept/reactivated): %w", app, oldRevision, err)
+	}
+	// PATCH returns no body, so re-read the app for the new revision name.
+	readCtx := context.WithoutCancel(ctx)
+	updatedResp, err := appsClient.Get(readCtx, c.cfg.SandboxRG, app, nil)
+	if err != nil {
+		return "", "", fmt.Errorf("image swap for app %q completed but the app could not be re-read to find the new revision: %w", app, err)
+	}
+	if updatedResp.Properties != nil {
+		newRevision = strVal(updatedResp.Properties.LatestRevisionName)
+	}
+	if newRevision == "" || newRevision == oldRevision {
+		return "", "", fmt.Errorf("image swap for app %q completed but no new revision appeared (latest is still %q); check get_app_images before retrying", app, oldRevision)
+	}
+
+	// Wait until the new revision reports healthy, then make sure it is the
+	// one serving traffic. On failure, reactivate the old revision and
+	// report — never leave a broken revision as the live one.
+	healthy, healthErr := waitRevisionHealthy(ctx, c, app, newRevision, 3*time.Minute)
+	if !healthy {
+		restore()
+		return "", "", fmt.Errorf("new revision %q did not become healthy (%v); old revision %q was reactivated", newRevision, healthErr, oldRevision)
+	}
+	if err := c.ensureRevisionTraffic(ctx, app, newRevision); err != nil {
+		restore()
+		return "", "", fmt.Errorf("new revision %q is healthy but traffic could not be shifted to it (%v); old revision %q was reactivated", newRevision, err, oldRevision)
+	}
+
+	if rev, err := revisionsClient.GetRevision(readCtx, c.cfg.SandboxRG, app, newRevision, nil); err == nil && rev.Properties != nil {
+		if fqdn := strVal(rev.Properties.Fqdn); fqdn != "" {
+			newRevURL = "https://" + fqdn
+		}
+	}
+	return newRevision, newRevURL, nil
+}
+
 func currentAppImage(app *armappcontainers.ContainerApp) string {
 	if app.Properties == nil || app.Properties.Template == nil || len(app.Properties.Template.Containers) == 0 || app.Properties.Template.Containers[0] == nil {
 		return ""
@@ -495,8 +551,10 @@ func currentAppImage(app *armappcontainers.ContainerApp) string {
 	return strVal(app.Properties.Template.Containers[0].Image)
 }
 
-// revisionSuffix makes a new revision name suffix from a tag, e.g.
-// "v1.2.3-1790000000". Lowercase alphanumerics and hyphens only.
+// revisionSuffix makes a short new revision-name suffix from a tag, e.g.
+// "v1-2-3-m4x9k2" (tag trimmed to 16 chars + base-36 timestamp). Kept short
+// because the full revision name is "<app>--<suffix>" and Azure limits its
+// length; with a 32-char app name this stays well under the limit.
 func revisionSuffix(tag string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(tag) {
@@ -507,13 +565,13 @@ func revisionSuffix(tag string) string {
 		}
 	}
 	s := strings.Trim(b.String(), "-")
-	if len(s) > 30 {
-		s = s[:30]
+	if len(s) > 16 {
+		s = strings.TrimRight(s[:16], "-")
 	}
 	if s == "" {
 		s = "rev"
 	}
-	return fmt.Sprintf("%s-%d", s, time.Now().Unix())
+	return s + "-" + strconv.FormatInt(time.Now().Unix(), 36)
 }
 
 // waitRevisionHealthy polls a revision until it is Succeeded + Healthy, or

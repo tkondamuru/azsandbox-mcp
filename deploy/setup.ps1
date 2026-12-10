@@ -87,5 +87,8 @@ $config = [ordered]@{
 $configPath = Join-Path $PSScriptRoot '../.azsandbox.local.json'
 $config | ConvertTo-Json | Set-Content -Path $configPath -Encoding utf8
 
+# --- 8. narrow roles for the container tools (registry, environment, logs) --
+& (Join-Path $PSScriptRoot 'grant-roles.ps1')
+
 Write-Host "`nSetup complete. Config + token saved to .azsandbox.local.json (gitignored)." -ForegroundColor Green
 Write-Host 'Next: ./deploy/deploy.ps1'

@@ -33,24 +33,44 @@ try {
   $image = "$registry/$repo@$digest"
   Write-Host "  image: $image"
 
-  # --- 2. create or update the app -------------------------------------------
+  # --- 2. Azure config for the container tools (env vars, no secrets) --------
+  $clientId = Invoke-Az identity show --ids $cfg.identityId --query clientId -o tsv
+  $workspaceId = Invoke-Az containerapp env show -g $cfg.hostRg -n $cfg.envName `
+    --query properties.appLogsConfiguration.logAnalyticsConfiguration.customerId -o tsv
+  $azureEnv = @(
+    "AZURE_SUBSCRIPTION_ID=$($cfg.subscriptionId)",
+    "AZURE_SANDBOX_RESOURCE_GROUP=$($cfg.sandboxRg)",
+    "AZURE_ACR_NAME=$($cfg.acrName)",
+    "AZURE_ACR_RESOURCE_GROUP=$($cfg.hostRg)",
+    "AZURE_CLIENT_ID=$clientId",
+    "AZURE_LOG_ANALYTICS_WORKSPACE_ID=$workspaceId",
+    "AZURE_CONTAINERAPPS_ENVIRONMENT=$($cfg.envName)",
+    "AZURE_PROTECTED_REPOSITORIES=$repo"
+  )
+
+  # --- 3. create or update the app -------------------------------------------
   & az containerapp show -g $cfg.hostRg -n $cfg.appName -o none 2>$null
   if ($LASTEXITCODE -ne 0) {
     Write-Host "> creating $($cfg.appName)" -ForegroundColor Yellow
-    Invoke-Az containerapp create -g $cfg.hostRg -n $cfg.appName `
-      --environment $cfg.envName `
-      --image $image `
-      --user-assigned $cfg.identityId `
-      --registry-server $registry --registry-identity $cfg.identityId `
-      --ingress external --target-port 8080 `
-      --secrets "mcp-token=$($cfg.mcpToken)" `
-      --env-vars "MCP_TOKEN=secretref:mcp-token" `
-      --cpu 0.25 --memory 0.5Gi `
-      --min-replicas 0 --max-replicas 1 `
-      -o none
+    $createArgs = @(
+      'containerapp', 'create', '-g', $cfg.hostRg, '-n', $cfg.appName,
+      '--environment', $cfg.envName,
+      '--image', $image,
+      '--user-assigned', $cfg.identityId,
+      '--registry-server', $registry, '--registry-identity', $cfg.identityId,
+      '--ingress', 'external', '--target-port', '8080',
+      '--secrets', "mcp-token=$($cfg.mcpToken)",
+      '--cpu', '0.25', '--memory', '0.5Gi',
+      '--min-replicas', '0', '--max-replicas', '1',
+      '--env-vars', 'MCP_TOKEN=secretref:mcp-token'
+    ) + $azureEnv + @('-o', 'none')
+    Invoke-Az @createArgs
   } else {
     Write-Host "> updating $($cfg.appName)" -ForegroundColor Yellow
-    Invoke-Az containerapp update -g $cfg.hostRg -n $cfg.appName --image $image -o none
+    # --set-env-vars merges: MCP_TOKEN and anything else already set is kept
+    $updateArgs = @('containerapp', 'update', '-g', $cfg.hostRg, '-n', $cfg.appName,
+      '--image', $image, '--set-env-vars') + $azureEnv + @('-o', 'none')
+    Invoke-Az @updateArgs
   }
 
   $fqdn = Invoke-Az containerapp show -g $cfg.hostRg -n $cfg.appName --query properties.configuration.ingress.fqdn -o tsv

@@ -15,7 +15,7 @@ import (
 // ---------------------------------------------------------------------------
 // get_logs: console logs for a Container App, via Log Analytics.
 //
-// Container Apps writes console logs to the ContainerAppConsoleLogs table in
+// Container Apps writes console logs to the ContainerAppConsoleLogs_CL table in
 // the Log Analytics workspace attached to the environment. That workspace ID
 // is AZURE_LOG_ANALYTICS_WORKSPACE_ID; without it this tool errors clearly
 // instead of guessing. (Find the ID with:
@@ -77,7 +77,10 @@ func getLogs(ctx context.Context, req *mcp.CallToolRequest, in GetLogsIn) (*mcp.
 
 	// App/revision names are validated to alphanumerics + hyphen, so
 	// interpolating them into the KQL string is safe.
-	query := fmt.Sprintf("ContainerAppConsoleLogs | where ContainerAppName_s == '%s'", in.App)
+	// ContainerAppConsoleLogs_CL is the table a Container Apps environment
+	// writes to when its log destination is Log Analytics (the default from
+	// `az containerapp env create`); its columns carry the _s suffix.
+	query := fmt.Sprintf("ContainerAppConsoleLogs_CL | where ContainerAppName_s == '%s'", in.App)
 	if in.Revision != "" {
 		query += fmt.Sprintf(" | where RevisionName_s == '%s'", in.Revision)
 	}

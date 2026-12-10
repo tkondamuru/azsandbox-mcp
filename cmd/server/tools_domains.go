@@ -123,8 +123,9 @@ type DNSRecord struct {
 
 // dnsRecordsFor builds the exact DNS records for a domain. For a
 // subdomain the CNAME must point DIRECTLY at the app's generated FQDN —
-// pointing it at Cloudflare, a Traffic Manager, or any intermediate
-// CNAME blocks managed-certificate issuance and renewal.
+// a proxy in front (Cloudflare's orange-cloud proxy, Front Door, Traffic
+// Manager) or an intermediate CNAME blocks managed-certificate issuance and
+// renewal. A Cloudflare record set to "DNS only" (grey cloud) is fine.
 func dnsRecordsFor(domain, verificationID, appFQDN, staticIP string, isApex bool) []DNSRecord {
 	zone := domain
 	if parts := strings.Split(domain, "."); len(parts) > 2 {
@@ -145,7 +146,7 @@ func dnsRecordsFor(domain, verificationID, appFQDN, staticIP string, isApex bool
 	}
 	records = append(records, DNSRecord{
 		Type: "CNAME", Host: domain, HostRelative: sub, Name: domain, Value: appFQDN,
-		Purpose: "Points the subdomain directly at the Container App's generated domain name. Do not point it at an intermediate CNAME (Cloudflare, Traffic Manager, etc.) or managed-certificate issuance will fail.",
+		Purpose: "Points the subdomain directly at the Container App's generated domain name. Any DNS provider works, including Cloudflare, but the record must not be proxied: in Cloudflare set it to \"DNS only\" (grey cloud), not \"Proxied\" (orange cloud). Do not chain it through another CNAME or a proxy (Front Door, Traffic Manager), or managed-certificate issuance and renewal will fail.",
 	})
 	records = append(records, DNSRecord{
 		Type: "TXT", Host: "asuid." + domain, HostRelative: "asuid." + sub, Name: "asuid." + domain, Value: verificationID,
@@ -768,12 +769,19 @@ func bindCustomDomain(ctx context.Context, req *mcp.CallToolRequest, in BindCust
 			// plainly instead of guessing a location.
 			return nil, out, fmt.Errorf("cannot create a managed certificate: %v", err)
 		}
+		// Register the hostname on the app first (TLS disabled), the same
+		// order `az containerapp hostname bind` uses: Azure issues a managed
+		// certificate only for a hostname already added to an app.
+		if !alreadyBound {
+			if err := clients.patchCustomDomain(ctx, in.App, domain, armappcontainers.BindingTypeDisabled, ""); err != nil {
+				return nil, out, fmt.Errorf("could not add hostname %q to app %q before requesting its certificate: %w", domain, in.App, err)
+			}
+		}
 		certName = managedCertNameForDomain(domain)
 		cert, err := clients.createManagedCertificate(ctx, envRG, envName, location, domain, validation)
 		if err != nil {
-			// Leave the hostname bound without TLS so the domain is at
-			// least registered, and hand back the CLI fallback.
-			_ = clients.patchCustomDomain(ctx, in.App, domain, armappcontainers.BindingTypeDisabled, "")
+			// The hostname is already registered with TLS disabled (above);
+			// hand back the CLI fallback.
 			return nil, out, fmt.Errorf("managed certificate creation failed (%v). The hostname has been added with TLS disabled; check the error, then finish the binding with: az containerapp hostname bind -g %s -n %s --hostname %s --environment %s --validation-method %s — or call bind_custom_domain again once the cause is fixed", err, clients.cfg.SandboxRG, in.App, domain, envName, validation)
 		}
 		certID, certStatus = cert.ID, cert.provisioningState()
