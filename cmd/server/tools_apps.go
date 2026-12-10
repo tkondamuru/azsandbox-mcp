@@ -22,20 +22,28 @@ import (
 // ---------------------------------------------------------------------------
 
 type AppSummary struct {
-	Name              string  `json:"name"`
-	FQDN              string  `json:"fqdn"`
-	URL               string  `json:"url"`
-	ProvisioningState string  `json:"provisioning_state"`
-	CurrentImage      string  `json:"current_image"`
-	CurrentTag        string  `json:"current_tag,omitempty"`
-	CurrentDigest     string  `json:"current_digest,omitempty"`
-	LatestRevision    string  `json:"latest_revision"`
-	Replicas          int32   `json:"replicas"`
-	CPU               float64 `json:"cpu_cores"`
-	Memory            string  `json:"memory"`
-	MinReplicas       int32   `json:"min_replicas"`
-	MaxReplicas       int32   `json:"max_replicas"`
-	ExternalIngress   bool    `json:"external_ingress"`
+	Name string `json:"name"`
+	// How to reach the app (see tools_endpoints.go). public_url is empty for
+	// internal-only apps; internal_url is what other apps in the environment
+	// use (https://<fqdn> for http, <name>:<port> for tcp).
+	Transport         string             `json:"transport"`
+	PublicURL         string             `json:"public_url"`
+	InternalURL       string             `json:"internal_url"`
+	ExposedPort       int32              `json:"exposed_port,omitempty"`
+	CustomDomains     []CustomDomainInfo `json:"custom_domains"`
+	EndpointsNote     string             `json:"endpoints_note,omitempty"`
+	FQDN              string             `json:"fqdn"`
+	ProvisioningState string             `json:"provisioning_state"`
+	CurrentImage      string             `json:"current_image"`
+	CurrentTag        string             `json:"current_tag,omitempty"`
+	CurrentDigest     string             `json:"current_digest,omitempty"`
+	LatestRevision    string             `json:"latest_revision"`
+	Replicas          int32              `json:"replicas"`
+	CPU               float64            `json:"cpu_cores"`
+	Memory            string             `json:"memory"`
+	MinReplicas       int32              `json:"min_replicas"`
+	MaxReplicas       int32              `json:"max_replicas"`
+	ExternalIngress   bool               `json:"external_ingress"`
 }
 
 type ListAppsIn struct{}
@@ -79,6 +87,20 @@ func listApps(ctx context.Context, req *mcp.CallToolRequest, in ListAppsIn) (*mc
 			out.Apps = append(out.Apps, summary)
 		}
 	}
+	// Endpoints for every app in one call (best effort: a failure must not
+	// fail the whole list).
+	endpoints, epErr := clients.allAppEndpoints(ctx)
+	for i := range out.Apps {
+		if ep, ok := endpoints[strings.ToLower(out.Apps[i].Name)]; epErr == nil && ok {
+			out.Apps[i].applyEndpoints(ep)
+		} else {
+			reason := "app not in endpoint list"
+			if epErr != nil {
+				reason = epErr.Error()
+			}
+			out.Apps[i].applyFallbackEndpoints(reason)
+		}
+	}
 	out.Count = len(out.Apps)
 	return nil, out, nil
 }
@@ -95,9 +117,6 @@ func summarizeApp(app *armappcontainers.ContainerApp) AppSummary {
 	if app.Properties.Configuration != nil && app.Properties.Configuration.Ingress != nil {
 		s.FQDN = strVal(app.Properties.Configuration.Ingress.Fqdn)
 		s.ExternalIngress = boolVal(app.Properties.Configuration.Ingress.External)
-	}
-	if s.FQDN != "" {
-		s.URL = "https://" + s.FQDN
 	}
 	if app.Properties.Template != nil {
 		if app.Properties.Template.Scale != nil {
@@ -163,6 +182,11 @@ func getApp(ctx context.Context, req *mcp.CallToolRequest, in GetAppIn) (*mcp.Ca
 				}
 			}
 		}
+	}
+	if ep, err := clients.appEndpoints(ctx, in.App); err == nil {
+		out.applyEndpoints(ep)
+	} else {
+		out.applyFallbackEndpoints(err.Error())
 	}
 	// Replica count from the latest revision (best effort).
 	if out.LatestRevision != "" {

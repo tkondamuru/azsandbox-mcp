@@ -241,3 +241,13 @@ env credentials locally).
 - Still to do: volumes (persistent data), `delete_app` (only apps tagged
   `createdBy=azsandbox-mcp`), async job pattern for `create_app` /
   `swap_image`, custom role instead of Contributor on the environment.
+
+## list_apps / get_app endpoints (Dec 10, 2026)
+Each app now reports how to reach it: `transport` (http/tcp/none),
+`public_url` (empty = internal-only), `internal_url` (what other apps use:
+`https://<fqdn>` for http, `<name>:<port>` for tcp), `custom_domains`
+(domain, url, `tls`: secured / no_tls). Read with a direct ARM call at
+api-version 2024-03-01 (`tools_endpoints.go`) because the SDK in go.mod
+cannot see TCP `exposedPort`; one paged list call for `list_apps`. If that
+read fails, the tools fall back to the SDK view and say so in
+`endpoints_note`. The old ambiguous `url` field is removed.

@@ -115,11 +115,11 @@ func main() {
 	}, wait)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_apps",
-		Description: "List all Container Apps in the sandbox resource group (AZURE_SANDBOX_RESOURCE_GROUP only), with URL, current image, latest revision, replicas and CPU/memory.",
+		Description: "List all Container Apps in the sandbox resource group (AZURE_SANDBOX_RESOURCE_GROUP only). For each: transport (http/tcp), public_url (empty = internal-only), internal_url (what other apps use: https://<fqdn> for http, <name>:<port> for tcp), custom_domains with TLS status, current image, latest revision, replicas and CPU/memory.",
 	}, listApps)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_app",
-		Description: "Get one Container App's detail: status, URL, current revision/image, ingress, replicas, scale, and environment variable names (never values).",
+		Description: "Get one Container App's detail: status, transport, public_url, internal_url, custom_domains with TLS status, current revision/image, ingress, replicas, scale, and environment variable names (never values).",
 	}, getApp)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_app_images",
