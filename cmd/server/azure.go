@@ -45,7 +45,12 @@ type azureConfig struct {
 	ACRResourceGrp string // host RG: where setup.ps1 created the registry
 	WorkspaceID    string // optional; get_logs only
 	EnvName        string // optional; create_app joins this environment
-	IdentityID     string // optional; create_app assigns this identity (AZURE_IDENTITY_ID)
+	EnvRG          string // resource group of EnvName (default: ACRResourceGrp)
+	// AppsIdentityID is the PULL-ONLY user-assigned identity create_app gives
+	// every new app (AZURE_APPS_IDENTITY_ID). Never the MCP server's own
+	// identity: app code can request tokens for whatever identity it runs
+	// with, and sandbox apps run untrusted code.
+	AppsIdentityID string
 	// ProtectedRepos are ACR repositories the agent must never write to
 	// (tag_image / build_image_from_repo). The MCP server's own image lives
 	// in the same registry as the sandbox images, so it is protected by
@@ -80,7 +85,11 @@ func loadAzureConfig(getenv func(string) string) (*azureConfig, error) {
 		ACRResourceGrp: strings.TrimSpace(getenv("AZURE_ACR_RESOURCE_GROUP")),
 		WorkspaceID:    strings.TrimSpace(getenv("AZURE_LOG_ANALYTICS_WORKSPACE_ID")),
 		EnvName:        strings.TrimSpace(getenv("AZURE_CONTAINERAPPS_ENVIRONMENT")),
-		IdentityID:     strings.TrimSpace(getenv("AZURE_IDENTITY_ID")),
+		EnvRG:          strings.TrimSpace(getenv("AZURE_CONTAINERAPPS_ENVIRONMENT_RESOURCE_GROUP")),
+		AppsIdentityID: strings.TrimSpace(getenv("AZURE_APPS_IDENTITY_ID")),
+	}
+	if cfg.EnvRG == "" {
+		cfg.EnvRG = cfg.ACRResourceGrp
 	}
 	protected := strings.TrimSpace(getenv("AZURE_PROTECTED_REPOSITORIES"))
 	if protected == "" {

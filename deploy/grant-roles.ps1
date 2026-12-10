@@ -11,7 +11,8 @@
     Environment: Contributor                                   (custom domains + managed certificates,
                                                                 and letting sandbox apps join it later)
     Workspace  : Log Analytics Reader                          (get_logs)
-    Identity   : Managed Identity Operator on itself           (create_app assigns it to new apps)
+    Apps identity id-<prefix>-apps (created here): AcrPull on the registry ONLY - every sandbox app runs with it.
+    Apps identity : Managed Identity Operator for the MCP identity  (create_app attaches it to new apps)
   If a narrow registry role does not exist in your tenant, it falls back to Contributor
   on the registry and says so.
 
@@ -43,11 +44,42 @@ function Grant-Role([string]$Role, [string]$Scope, [string]$Label, [string]$Fall
   Write-Host "  + $Role on $Label" -ForegroundColor Green
 }
 
-Write-Host '> identity (self-assign, so create_app can attach it to a new app)' -ForegroundColor Yellow
-Grant-Role 'Managed Identity Operator' $cfg.identityId 'identity'
+# --- pull-only identity for sandbox apps (create_app) ------------------------
+# Sandbox apps run untrusted code, and code can request tokens for whatever
+# identity it runs with, so apps NEVER get the MCP server's identity. They get
+# id-<prefix>-apps, which can only pull images. The MCP identity is allowed to
+# ATTACH it to new apps (Managed Identity Operator on it) and nothing more.
+$mcpIdentityName = ($cfg.identityId -split '/')[-1]
+$appsIdentityName = if ($cfg.PSObject.Properties['appsIdentityName']) { $cfg.appsIdentityName }
+                    elseif ($mcpIdentityName -match '-mcp$') { $mcpIdentityName -replace '-mcp$', '-apps' }
+                    else { "$mcpIdentityName-apps" }
+Write-Host "> pull-only identity for sandbox apps ($appsIdentityName)" -ForegroundColor Yellow
+& az identity show -g $cfg.hostRg -n $appsIdentityName -o none 2>$null
+if ($LASTEXITCODE -ne 0) {
+  Invoke-Az identity create -g $cfg.hostRg -n $appsIdentityName -o none
+  Write-Host "  + created $appsIdentityName" -ForegroundColor Green
+  Start-Sleep -Seconds 20   # let the new identity propagate before assigning roles
+}
+$appsIdentity = Invoke-Az identity show -g $cfg.hostRg -n $appsIdentityName -o json | ConvertFrom-Json
+
+# Remove the old self-assignment (MCP identity operating on itself), if present.
+$selfOp = Invoke-Az role assignment list --assignee $principalId --scope $cfg.identityId --role 'Managed Identity Operator' --query "[].id" -o tsv
+foreach ($id in ($selfOp -split "`n" | Where-Object { $_ })) {
+  Invoke-Az role assignment delete --ids $id -o none
+  Write-Host '  - removed Managed Identity Operator of the MCP identity on itself' -ForegroundColor Green
+}
+Grant-Role 'Managed Identity Operator' $appsIdentity.id $appsIdentityName
 
 Write-Host '> registry' -ForegroundColor Yellow
 $acrId = Invoke-Az acr show -n $cfg.acrName --query id -o tsv
+# sandbox apps: pull only
+$have = Invoke-Az role assignment list --assignee $appsIdentity.principalId --scope $acrId --role AcrPull --query "length(@)" -o tsv
+if ($have -eq '0') {
+  Invoke-Az role assignment create --assignee-object-id $appsIdentity.principalId --assignee-principal-type ServicePrincipal `
+    --role AcrPull --scope $acrId -o none
+  Write-Host "  + AcrPull for $appsIdentityName on $($cfg.acrName)" -ForegroundColor Green
+} else { Write-Host "  = AcrPull for $appsIdentityName on $($cfg.acrName) (already assigned)" }
+# MCP server
 Grant-Role 'AcrPull' $acrId $cfg.acrName
 Grant-Role 'Container Registry Tasks Contributor' $acrId $cfg.acrName 'Contributor'
 Grant-Role 'Container Registry Data Importer and Data Reader' $acrId $cfg.acrName 'Contributor'

@@ -476,19 +476,19 @@ func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.C
 		return "", "", err
 	}
 
-	// PATCH the full template (fetched live, image changed, revision suffix
-	// bumped so a new revision is created). Secrets are stripped from the
-	// PATCH body so they are preserved as-is; the merge-patch only changes
-	// what we send. Env vars, resources, probes and scale come from the
-	// live app, so nothing else about the app changes.
-	envelope := live
-	if envelope.Properties == nil || envelope.Properties.Template == nil || len(envelope.Properties.Template.Containers) == 0 || envelope.Properties.Template.Containers[0] == nil {
+	// PATCH only the template (fetched live, image changed, revision suffix
+	// bumped so a new revision is created). Configuration is left out of the
+	// body entirely, so ingress (including TCP exposedPort, which this older
+	// SDK cannot represent), registries, secrets and custom domains are
+	// untouched. Env vars, resources and scale come from the live template.
+	if live.Properties == nil || live.Properties.Template == nil || len(live.Properties.Template.Containers) == 0 || live.Properties.Template.Containers[0] == nil {
 		return "", "", fmt.Errorf("app %q has no container template to update", app)
 	}
-	envelope.Properties.Template.Containers[0].Image = to.Ptr(image)
-	envelope.Properties.Template.RevisionSuffix = to.Ptr(revisionSuffix(suffixTag))
-	if envelope.Properties.Configuration != nil {
-		envelope.Properties.Configuration.Secrets = nil
+	template := *live.Properties.Template
+	template.Containers[0].Image = to.Ptr(image)
+	template.RevisionSuffix = to.Ptr(revisionSuffix(suffixTag))
+	envelope := armappcontainers.ContainerApp{
+		Properties: &armappcontainers.ContainerAppProperties{Template: &template},
 	}
 
 	restore := func() {
@@ -574,8 +574,8 @@ func revisionSuffix(tag string) string {
 	return s + "-" + strconv.FormatInt(time.Now().Unix(), 36)
 }
 
-// waitRevisionHealthy polls a revision until it is Succeeded + Healthy, or
-// the timeout expires.
+// waitRevisionHealthy polls a revision until it is Succeeded and Healthy
+// (or None: provisioned, scaled to zero), or the timeout expires.
 func waitRevisionHealthy(ctx context.Context, clients *azureClients, app, revision string, timeout time.Duration) (bool, error) {
 	revisionsClient, err := clients.revisionsClient()
 	if err != nil {
@@ -596,7 +596,12 @@ func waitRevisionHealthy(ctx context.Context, clients *azureClients, app, revisi
 			if resp.Properties.HealthState != nil {
 				health = string(*resp.Properties.HealthState)
 			}
-			if state == "Succeeded" && (health == "Healthy" || health == "") {
+			// "None" is what an idle / scaled-to-zero revision reports: it
+			// provisioned fine but has no replica to probe. With
+			// min_replicas 0 (the sandbox default) that is the normal
+			// healthy state, so it counts as healthy here. "Unhealthy"
+			// keeps waiting until the timeout.
+			if state == "Succeeded" && (health == "Healthy" || health == "None" || health == "") {
 				return true, nil
 			}
 			if state == "Failed" || state == "Canceled" {

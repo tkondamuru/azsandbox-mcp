@@ -6,7 +6,7 @@
 //   - wait: sleeps N seconds, to test client timeouts and approval prompts
 //
 // Container tools (Azure SDK for Go, scoped to AZURE_SANDBOX_RESOURCE_GROUP):
-//   - list_apps, get_app, get_app_images, swap_image, create_app
+//   - list_apps, get_app, get_app_images, swap_image, create_app, import_public_image
 //   - tag_image, build_image_from_repo, get_job, wait_job
 //   - get_logs (needs AZURE_LOG_ANALYTICS_WORKSPACE_ID)
 //   - get_domain_verification_id, bind_custom_domain, get_domain_status
@@ -131,8 +131,12 @@ func main() {
 	}, swapImage)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "create_app",
-		Description: "Create a new Container App in the sandbox resource group from an image already in this ACR (build it first with build_image_from_repo). Joins the shared Container Apps environment, runs with the MCP server's user-assigned identity so it can pull from ACR, external ingress on by default, scale to zero (min 0, max 1) unless told otherwise. Refuses if the app already exists — use swap_image then. Blocks until the first revision is healthy, up to about 8 minutes.",
+		Description: "Create a new Container App in the sandbox resource group from an image already in this ACR. transport http (default) for websites/web APIs: HTTPS only (http redirects); other apps call the returned internal_url, and external_ingress (default true) also makes it public. transport tcp for Redis/databases: internal only, other apps connect to <app>:<exposed_port>. Sandbox defaults: 0.25 vCPU / 0.5Gi, scale to zero (min 0, max 1); caps 1 vCPU, 3 replicas. env_vars for settings, secrets for passwords (never returned). Runs with a pull-only identity. Refuses if the app exists (use swap_image). Blocks until the first revision is healthy, up to about 8 minutes.",
 	}, createApp)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "import_public_image",
+		Description: "Copy a public image (e.g. redis:7.4, postgres:16-alpine) from docker.io, mcr.microsoft.com, ghcr.io or quay.io into this ACR under an explicit version tag (never :latest), so sandbox apps can run it with create_app. Never overwrites an existing tag.",
+	}, importPublicImage)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "tag_image",
 		Description: "Tag an image in ACR by name: copy an existing tag or digest to a new versioned tag. The new tag must not be 'latest'. Every image must have a tag so it can be tracked.",

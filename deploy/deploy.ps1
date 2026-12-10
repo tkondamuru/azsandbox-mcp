@@ -37,6 +37,16 @@ try {
   $clientId = Invoke-Az identity show --ids $cfg.identityId --query clientId -o tsv
   $workspaceId = Invoke-Az containerapp env show -g $cfg.hostRg -n $cfg.envName `
     --query properties.appLogsConfiguration.logAnalyticsConfiguration.customerId -o tsv
+  # pull-only identity create_app gives sandbox apps (created by grant-roles.ps1)
+  $mcpIdentityName = ($cfg.identityId -split '/')[-1]
+  $appsIdentityName = if ($cfg.PSObject.Properties['appsIdentityName']) { $cfg.appsIdentityName }
+                      elseif ($mcpIdentityName -match '-mcp$') { $mcpIdentityName -replace '-mcp$', '-apps' }
+                      else { "$mcpIdentityName-apps" }
+  $appsIdentityId = & az identity show -g $cfg.hostRg -n $appsIdentityName --query id -o tsv 2>$null
+  if (-not $appsIdentityId) {
+    Write-Host "  note: $appsIdentityName not found - run ./deploy/grant-roles.ps1 first; create_app will refuse until then" -ForegroundColor DarkYellow
+    $appsIdentityId = ''
+  }
   $azureEnv = @(
     "AZURE_SUBSCRIPTION_ID=$($cfg.subscriptionId)",
     "AZURE_SANDBOX_RESOURCE_GROUP=$($cfg.sandboxRg)",
@@ -45,7 +55,8 @@ try {
     "AZURE_CLIENT_ID=$clientId",
     "AZURE_LOG_ANALYTICS_WORKSPACE_ID=$workspaceId",
     "AZURE_CONTAINERAPPS_ENVIRONMENT=$($cfg.envName)",
-    "AZURE_IDENTITY_ID=$($cfg.identityId)",
+    "AZURE_APPS_IDENTITY_ID=$appsIdentityId",
+    "AZURE_CONTAINERAPPS_ENVIRONMENT_RESOURCE_GROUP=$($cfg.hostRg)",
     "AZURE_PROTECTED_REPOSITORIES=$repo"
   )
 

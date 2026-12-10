@@ -59,7 +59,8 @@ the agent moves on; on failure it reactivates the old revision.
 | `get_app` | `app` | One app's status, URL, current revision/image, ingress, replicas, scale, env var **names only** (never values) |
 | `get_app_images` | `app` | Current image (tag + digest) + previous images from revision history, newest first, with revision name, active/traffic weight, health, created time |
 | `swap_image` | `app`, `image` (repo:tag or repo@sha256:…) **or** `rollback_to_revision` | Resolves tag → digest via ACR, PATCHes the live template with the digest-pinned image + new revision suffix, waits for the revision to go healthy, shifts 100% traffic to it in Multiple-revisions mode. Old revision is kept; on failure the old revision is reactivated. Rollback path reactivates a previous revision. |
-| `create_app` | `app`, `image` (repo:tag or repo@sha256:…), `target_port` (default 8080), `cpu_cores` (default 0.25), `memory` (default 0.5Gi), `min_replicas` (default 0), `max_replicas` (default 1), `external_ingress` (default true), `env_vars` (plain values only, no secrets) | Creates a new Container App in the sandbox RG from an image already in ACR, joined to the shared environment (`AZURE_CONTAINERAPPS_ENVIRONMENT`), running with the MCP server's user-assigned identity (`AZURE_IDENTITY_ID`) as both app identity and registry identity. HTTP redirects to HTTPS. Refuses if the app already exists (use `swap_image` then). Blocks until the first revision is healthy (create up to ~5 min + health wait up to ~3 min); a client timeout does not stop the create, so check `get_app` before retrying. |
+| `create_app` | `app`, `image` (repo:tag or repo@sha256:…), `transport` (`http` default / `tcp`), `target_port` (default 8080 for http; required for tcp), `exposed_port` (tcp; default = target_port), `external_ingress` (http; default true; tcp always internal), `cpu_cores` (0.25 default … 1.0; memory = 2× CPU), `min_replicas` (default 0), `max_replicas` (default 1, max 3), `env_vars`, `secrets` | Creates a new Container App in the sandbox RG from an image in ACR, joined to the shared environment, running with the **pull-only** apps identity (`AZURE_APPS_IDENTITY_ID`). Created with a direct ARM PUT (api-version 2024-03-01) because the SDK in go.mod predates TCP ingress. Tagged `createdBy=azsandbox-mcp`. Public http apps force HTTPS; internal http apps allow plain HTTP so `http://<app>` works between apps. Refuses if the app exists. Blocks until the first revision is healthy (health `None` = idle scale-to-zero counts as healthy). |
+| `import_public_image` | `source` (e.g. `redis:7.4`), `target_repository?`, `target_tag?` | Copies a public image from docker.io / mcr.microsoft.com / ghcr.io / quay.io into this ACR under an explicit version tag (`:latest` refused, existing tags never overwritten). |
 | `tag_image` | `repository`, `source_tag` or `source_digest`, `new_tag` | Server-side retag in ACR (ARM ImportImage, no Docker). Returns repo, tag, digest, created time |
 | `build_image_from_repo` | `repo_url` (public GitHub), `ref` (default `main`), `dockerfile` (default `Dockerfile`), `context` (must be `.`), `repository`, `tag` (**required**) | Schedules an ACR Task build via the Azure SDK (direct ARM `scheduleRun` call, so the run ID is returned synchronously). Returns `job_id` + image immediately; digest appears in `get_job` once the build succeeds |
 | `get_job` | `job_id` | ACR run status, terminal or not, output images (tag + digest), created/finished times |
@@ -125,9 +126,9 @@ cannot find the identity). All are set by `deploy.ps1`. Optional:
 tag or build into; default `azsandbox-mcp`, the server's own image —
 one registry is shared by the server and the sandbox, so this guards it),
 `AZURE_LOG_ANALYTICS_WORKSPACE_ID` (`get_logs` only),
-`AZURE_CONTAINERAPPS_ENVIRONMENT` (the shared environment `create_app`
-joins) and `AZURE_IDENTITY_ID` (the user-assigned identity `create_app`
-assigns to new apps and uses to pull from ACR).
+`AZURE_CONTAINERAPPS_ENVIRONMENT` (+ `_RESOURCE_GROUP`; the shared
+environment `create_app` joins) and `AZURE_APPS_IDENTITY_ID` (the
+**pull-only** identity `create_app` gives every new app).
 If Azure env is missing, the new tools return an error naming the missing
 variable(s); `echo`/`wait`/`healthz` keep working without any Azure config.
 Auth is `DefaultAzureCredential` (managed identity in Azure; Azure CLI /
@@ -214,3 +215,29 @@ env credentials locally).
 - First live use will be the PATA site: `pata-website:initial-concept`
   is already built in ACR; `create_app` with `target_port` 80 will
   run it once the MCP server is redeployed with this tool.
+
+## create_app v2 + import_public_image (Dec 10, 2026)
+- **Security fix:** sandbox apps no longer run with the MCP server's
+  identity. App code can request tokens for whatever identity it runs
+  with, and apps are built from arbitrary public repos, so a shared
+  identity would hand untrusted code Contributor on the sandbox and the
+  environment. `grant-roles.ps1` now creates `id-<prefix>-apps` with
+  AcrPull on the registry only; the MCP identity gets Managed Identity
+  Operator on *that* identity (to attach it), and its old Managed
+  Identity Operator on itself is removed.
+- **TCP apps** (Redis, PostgreSQL): `transport tcp` + `exposed_port`,
+  always internal (external TCP needs a custom VNet). Apps reach each
+  other by name: `http://<app>` (port 80) or `<app>:<exposed_port>`.
+- **Secrets** for passwords: stored as Container Apps secrets, referenced
+  with `secretRef`, never returned by any tool.
+- **Sandbox defaults/caps:** 0.25 vCPU / 0.5Gi (memory always 2× CPU),
+  min 0 / max 1 replicas; caps 1 vCPU, 3 replicas.
+- **Health:** `waitRevisionHealthy` accepts `None` (provisioned, scaled to
+  zero) — otherwise every scale-to-zero create/swap would falsely fail.
+- **swap_image** now PATCHes only the template, so it cannot clobber
+  ingress settings (e.g. TCP `exposedPort`) the older SDK cannot represent.
+- `import_public_image`: allowlisted public registries, explicit version
+  tags, `NoForce` import (never overwrites a tag).
+- Still to do: volumes (persistent data), `delete_app` (only apps tagged
+  `createdBy=azsandbox-mcp`), async job pattern for `create_app` /
+  `swap_image`, custom role instead of Contributor on the environment.

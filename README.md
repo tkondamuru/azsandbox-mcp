@@ -2,7 +2,7 @@
 Go MCP server that lets AI agents safely build, deploy and manage containers in a scoped Azure sandbox.
 Runs on Azure Container Apps; the image is built in Azure with ACR Tasks (`az acr build`), so no local Docker is needed.
 
-**Status:** milestone 1 — container tools implemented (`list_apps`, `get_app`, `get_app_images`, `swap_image`, `create_app`, `tag_image`, `build_image_from_repo`, `get_job`, `wait_job`, `get_logs`, plus `echo`/`wait`) and custom-domain tools (`get_domain_verification_id`, `bind_custom_domain`, `get_domain_status`). Implemented and compile-tested locally Dec 9–10, 2026 (`go vet` + `go build` pass, local MCP smoke test lists all 15 tools). Live-verified against TJ's deployed server Dec 10, 2026 via Marley: `echo` (server version `3def9af`), `list_apps` (sandbox RG `rg-azsbx-sandbox`, 0 apps), `build_image_from_repo` + `wait_job` (pata-website `initial-concept`, job `ca3`, Succeeded in ~20s). `create_app`, `swap_image`, `tag_image`, `get_logs` and the domain tools are not yet verified live. See [docs/design.md](docs/design.md).
+**Status:** milestone 1 — container tools implemented (`list_apps`, `get_app`, `get_app_images`, `swap_image`, `create_app`, `import_public_image`, `tag_image`, `build_image_from_repo`, `get_job`, `wait_job`, `get_logs`, plus `echo`/`wait`) and custom-domain tools (`get_domain_verification_id`, `bind_custom_domain`, `get_domain_status`). Implemented and compile-tested locally Dec 9–10, 2026 (`go vet` + `go build` pass, local MCP smoke test lists all 15 tools). Live-verified against TJ's deployed server Dec 10, 2026 via Marley: `echo` (server version `3def9af`), `list_apps` (sandbox RG `rg-azsbx-sandbox`, 0 apps), `build_image_from_repo` + `wait_job` (pata-website `initial-concept`, job `ca3`, Succeeded in ~20s). `create_app`, `swap_image`, `tag_image`, `get_logs` and the domain tools are not yet verified live. See [docs/design.md](docs/design.md).
 
 **Tag rule:** every image, first or new, must always have a tag so it can be tracked. Builds require a versioned tag (`latest` is rejected), swaps are always digest-pinned, and a digest with no tag cannot be deployed until `tag_image` names it.
 
@@ -47,7 +47,8 @@ server's identity the narrow roles the container tools need (registry tasks
 vars on every deploy (`AZURE_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`,
 `AZURE_ACR_NAME`, `AZURE_ACR_RESOURCE_GROUP`, `AZURE_CLIENT_ID`,
 `AZURE_LOG_ANALYTICS_WORKSPACE_ID`, `AZURE_CONTAINERAPPS_ENVIRONMENT`,
-`AZURE_IDENTITY_ID`, `AZURE_PROTECTED_REPOSITORIES`) — no manual step. Then test:
+`AZURE_APPS_IDENTITY_ID`, `AZURE_CONTAINERAPPS_ENVIRONMENT_RESOURCE_GROUP`,
+`AZURE_PROTECTED_REPOSITORIES`) — no manual step. Then test:
 
 1. `tools/call list_apps` — should list the sandbox apps (empty is fine if none exist yet).
 2. `build_image_from_repo` on a small public repo with a versioned tag, then `wait_job` until `Succeeded` — `get_job` reports the digest.
@@ -57,6 +58,34 @@ vars on every deploy (`AZURE_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`,
 
 Locally (no Azure): the server still runs with just `MCP_TOKEN`, and the
 container tools return a clear error naming the missing env var(s).
+
+## Apps talking to each other (web + Redis + database)
+All apps share the Container Apps environment's private network, so they
+reach each other **by app name** — no VNet setup, no Azure permissions.
+
+| App | create_app | Others connect with |
+|---|---|---|
+| Website / API | `transport: http` (default), `target_port` = container port | its `internal_url`, e.g. `https://<app>.internal.<env-domain>` (HTTPS; public apps: `https://<app>.<env-domain>`) |
+| Redis | `transport: tcp`, `target_port: 6379` | `<app>:6379` |
+| PostgreSQL | `transport: tcp`, `target_port: 5432`, `secrets: {POSTGRES_PASSWORD: ...}` | `<app>:5432` |
+
+Public images come in through `import_public_image` (e.g. `redis:7.4` →
+`redis:7.4` in this ACR), then `create_app` runs them. **HTTPS everywhere**:
+every HTTP app, public or internal, is HTTPS-only (http:// redirects), and
+`create_app` returns the HTTPS `internal_url` other apps should use. Many
+HTTP apps can coexist — each has its own name, all on 443. `EXPOSE` in a Dockerfile is only
+documentation; the port that matters is `target_port`.
+
+Configuration: Dockerfile `ENV` = image defaults; `create_app` `env_vars` =
+per-app settings (override the defaults); `create_app` `secrets` =
+passwords (stored as Container Apps secrets, never returned).
+
+Sandbox defaults: 0.25 vCPU / 0.5Gi, scale to zero (min 0, max 1); caps
+1 vCPU, 3 replicas. Container disks are temporary: a Redis or database app
+loses its data on restart or scale to zero — fine for experiments.
+
+Every app runs with the **pull-only** identity `id-<prefix>-apps` (AcrPull
+on the registry, nothing else), never the MCP server's identity.
 
 ## Custom domains — map a subdomain to an app
 1. `get_domain_verification_id` for the app + subdomain — it returns the

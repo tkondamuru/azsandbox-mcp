@@ -419,3 +419,137 @@ func waitJob(ctx context.Context, req *mcp.CallToolRequest, in WaitJobIn) (*mcp.
 		}
 	}
 }
+
+// --- import_public_image ---------------------------------------------------------
+// Copies a public image (redis, postgres, ...) into this ACR so sandbox apps
+// pull it with the pull-only identity, under a pinned tag, with no Docker Hub
+// rate limits. Only well-known public registries are allowed.
+
+var importRegistries = map[string]string{
+	"docker.io":            "docker.io",
+	"index.docker.io":      "docker.io",
+	"registry-1.docker.io": "docker.io",
+	"mcr.microsoft.com":    "mcr.microsoft.com",
+	"ghcr.io":              "ghcr.io",
+	"quay.io":              "quay.io",
+}
+
+type ImportPublicImageIn struct {
+	Source           string `json:"source" jsonschema:"Public image with an explicit version tag, e.g. redis:7.4, postgres:16-alpine, docker.io/bitnami/redis:7.4, mcr.microsoft.com/mssql/server:2022-latest. Docker Hub is the default registry. Allowed registries: docker.io, mcr.microsoft.com, ghcr.io, quay.io."`
+	TargetRepository string `json:"target_repository,omitempty" jsonschema:"Repository name in this ACR. Default: the source path without the registry and without Docker Hub's library/ prefix (redis:7.4 -> redis)."`
+	TargetTag        string `json:"target_tag,omitempty" jsonschema:"Tag in this ACR. Default: the source tag."`
+}
+
+type ImportPublicImageOut struct {
+	Source   string `json:"source"`
+	Image    string `json:"image"`
+	Digest   string `json:"digest"`
+	NextStep string `json:"next_step"`
+}
+
+// parsePublicImage splits a public image reference into the registry, the
+// repository path on that registry, and the tag. A bare name means Docker
+// Hub, where official images live under library/.
+func parsePublicImage(s string) (registry, path, tag string, err error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", "", "", fmt.Errorf("source is required, e.g. redis:7.4")
+	}
+	if strings.Contains(s, "@") {
+		return "", "", "", fmt.Errorf("source %q: give a version tag (e.g. redis:7.4), not a digest — the tag is what makes the imported image trackable", s)
+	}
+	registry = "docker.io"
+	rest := s
+	if i := strings.Index(rest, "/"); i >= 0 {
+		first := rest[:i]
+		if strings.ContainsAny(first, ".:") || first == "localhost" {
+			canon, ok := importRegistries[strings.ToLower(first)]
+			if !ok {
+				return "", "", "", fmt.Errorf("registry %q is not allowed: import from docker.io, mcr.microsoft.com, ghcr.io or quay.io", first)
+			}
+			registry = canon
+			rest = rest[i+1:]
+		}
+	}
+	i := strings.LastIndex(rest, ":")
+	if i < 0 {
+		return "", "", "", fmt.Errorf("source %q has no tag: give an explicit version, e.g. redis:7.4", s)
+	}
+	path, tag = strings.ToLower(rest[:i]), rest[i+1:]
+	if tag == "latest" {
+		return "", "", "", fmt.Errorf("source %q uses :latest, which changes over time: pick an explicit version tag (e.g. redis:7.4)", s)
+	}
+	if registry == "docker.io" && !strings.Contains(path, "/") {
+		path = "library/" + path
+	}
+	if err := validateRepository(path); err != nil {
+		return "", "", "", err
+	}
+	if !tagRe.MatchString(strings.ToLower(tag)) {
+		return "", "", "", fmt.Errorf("invalid source tag %q", tag)
+	}
+	return registry, path, tag, nil
+}
+
+func importPublicImage(ctx context.Context, req *mcp.CallToolRequest, in ImportPublicImageIn) (*mcp.CallToolResult, ImportPublicImageOut, error) {
+	registry, path, tag, err := parsePublicImage(in.Source)
+	if err != nil {
+		return nil, ImportPublicImageOut{}, err
+	}
+	target := strings.TrimSpace(in.TargetRepository)
+	if target == "" {
+		target = strings.TrimPrefix(path, "library/")
+	}
+	if err := validateRepository(target); err != nil {
+		return nil, ImportPublicImageOut{}, err
+	}
+	targetTag := strings.TrimSpace(in.TargetTag)
+	if targetTag == "" {
+		targetTag = strings.ToLower(tag)
+	}
+	if err := validateTag(targetTag); err != nil {
+		return nil, ImportPublicImageOut{}, err
+	}
+
+	clients, err := getAzureClients(os.Getenv)
+	if err != nil {
+		return nil, ImportPublicImageOut{}, err
+	}
+	if err := clients.cfg.checkWritableRepo(target); err != nil {
+		return nil, ImportPublicImageOut{}, err
+	}
+	registriesClient, err := clients.registriesClient()
+	if err != nil {
+		return nil, ImportPublicImageOut{}, err
+	}
+	source := registry + "/" + path + ":" + tag
+	poller, err := registriesClient.BeginImportImage(ctx, clients.cfg.ACRResourceGrp, clients.cfg.ACRName,
+		armcontainerregistry.ImportImageParameters{
+			Source: &armcontainerregistry.ImportSource{
+				RegistryURI: to.Ptr(registry),
+				SourceImage: to.Ptr(path + ":" + tag),
+			},
+			// NoForce: never silently overwrite an existing tag in our ACR.
+			Mode:       to.Ptr(armcontainerregistry.ImportModeNoForce),
+			TargetTags: []*string{to.Ptr(target + ":" + targetTag)},
+		}, nil)
+	if err != nil {
+		return nil, ImportPublicImageOut{}, fmt.Errorf("could not start import of %s: %w (if %s:%s already exists, pick another target_tag)", source, err, target, targetTag)
+	}
+	importCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	if _, err := poller.PollUntilDone(importCtx, nil); err != nil {
+		return nil, ImportPublicImageOut{}, fmt.Errorf("import of %s did not complete: %w (if %s:%s already exists, pick another target_tag)", source, err, target, targetTag)
+	}
+	digest, _, err := tagDigest(ctx, clients, target, targetTag)
+	if err != nil {
+		return nil, ImportPublicImageOut{}, err
+	}
+	return nil, ImportPublicImageOut{
+		Source: source,
+		Image:  target + ":" + targetTag,
+		Digest: digest,
+		NextStep: "create_app with image " + target + ":" + targetTag +
+			" (for Redis/databases: transport tcp, target_port e.g. 6379 or 5432, and secrets for passwords)",
+	}, nil
+}
