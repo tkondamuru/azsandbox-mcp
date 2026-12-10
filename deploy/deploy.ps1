@@ -45,6 +45,7 @@ try {
     "AZURE_CLIENT_ID=$clientId",
     "AZURE_LOG_ANALYTICS_WORKSPACE_ID=$workspaceId",
     "AZURE_CONTAINERAPPS_ENVIRONMENT=$($cfg.envName)",
+    "AZURE_IDENTITY_ID=$($cfg.identityId)",
     "AZURE_PROTECTED_REPOSITORIES=$repo"
   )
 

@@ -11,6 +11,7 @@
     Environment: Contributor                                   (custom domains + managed certificates,
                                                                 and letting sandbox apps join it later)
     Workspace  : Log Analytics Reader                          (get_logs)
+    Identity   : Managed Identity Operator on itself           (create_app assigns it to new apps)
   If a narrow registry role does not exist in your tenant, it falls back to Contributor
   on the registry and says so.
 
@@ -41,6 +42,9 @@ function Grant-Role([string]$Role, [string]$Scope, [string]$Label, [string]$Fall
     --role $Role --scope $Scope -o none
   Write-Host "  + $Role on $Label" -ForegroundColor Green
 }
+
+Write-Host '> identity (self-assign, so create_app can attach it to a new app)' -ForegroundColor Yellow
+Grant-Role 'Managed Identity Operator' $cfg.identityId 'identity'
 
 Write-Host '> registry' -ForegroundColor Yellow
 $acrId = Invoke-Az acr show -n $cfg.acrName --query id -o tsv

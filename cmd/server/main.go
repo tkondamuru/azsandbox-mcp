@@ -6,7 +6,7 @@
 //   - wait: sleeps N seconds, to test client timeouts and approval prompts
 //
 // Container tools (Azure SDK for Go, scoped to AZURE_SANDBOX_RESOURCE_GROUP):
-//   - list_apps, get_app, get_app_images, swap_image
+//   - list_apps, get_app, get_app_images, swap_image, create_app
 //   - tag_image, build_image_from_repo, get_job, wait_job
 //   - get_logs (needs AZURE_LOG_ANALYTICS_WORKSPACE_ID)
 //   - get_domain_verification_id, bind_custom_domain, get_domain_status
@@ -129,6 +129,10 @@ func main() {
 		Name:        "swap_image",
 		Description: "Swap an app to a new image (repo:tag or repo@sha256:<digest>; tags resolve to a digest so the swap is always digest-pinned). Creates a new revision, waits until it is healthy, shifts traffic to it, and keeps the old revision for rollback. Give rollback_to_revision instead to reactivate a previous revision. Never deploys an untagged digest: a digest-only image must already have a tag in ACR (use tag_image first).",
 	}, swapImage)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "create_app",
+		Description: "Create a new Container App in the sandbox resource group from an image already in this ACR (build it first with build_image_from_repo). Joins the shared Container Apps environment, runs with the MCP server's user-assigned identity so it can pull from ACR, external ingress on by default, scale to zero (min 0, max 1) unless told otherwise. Refuses if the app already exists — use swap_image then. Blocks until the first revision is healthy, up to about 8 minutes.",
+	}, createApp)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "tag_image",
 		Description: "Tag an image in ACR by name: copy an existing tag or digest to a new versioned tag. The new tag must not be 'latest'. Every image must have a tag so it can be tracked.",

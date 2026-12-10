@@ -44,7 +44,8 @@ type azureConfig struct {
 	ACRName        string
 	ACRResourceGrp string // host RG: where setup.ps1 created the registry
 	WorkspaceID    string // optional; get_logs only
-	EnvName        string // optional; reserved for a future create_app
+	EnvName        string // optional; create_app joins this environment
+	IdentityID     string // optional; create_app assigns this identity (AZURE_IDENTITY_ID)
 	// ProtectedRepos are ACR repositories the agent must never write to
 	// (tag_image / build_image_from_repo). The MCP server's own image lives
 	// in the same registry as the sandbox images, so it is protected by
@@ -79,6 +80,7 @@ func loadAzureConfig(getenv func(string) string) (*azureConfig, error) {
 		ACRResourceGrp: strings.TrimSpace(getenv("AZURE_ACR_RESOURCE_GROUP")),
 		WorkspaceID:    strings.TrimSpace(getenv("AZURE_LOG_ANALYTICS_WORKSPACE_ID")),
 		EnvName:        strings.TrimSpace(getenv("AZURE_CONTAINERAPPS_ENVIRONMENT")),
+		IdentityID:     strings.TrimSpace(getenv("AZURE_IDENTITY_ID")),
 	}
 	protected := strings.TrimSpace(getenv("AZURE_PROTECTED_REPOSITORIES"))
 	if protected == "" {

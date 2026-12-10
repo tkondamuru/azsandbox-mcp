@@ -59,6 +59,7 @@ the agent moves on; on failure it reactivates the old revision.
 | `get_app` | `app` | One app's status, URL, current revision/image, ingress, replicas, scale, env var **names only** (never values) |
 | `get_app_images` | `app` | Current image (tag + digest) + previous images from revision history, newest first, with revision name, active/traffic weight, health, created time |
 | `swap_image` | `app`, `image` (repo:tag or repo@sha256:…) **or** `rollback_to_revision` | Resolves tag → digest via ACR, PATCHes the live template with the digest-pinned image + new revision suffix, waits for the revision to go healthy, shifts 100% traffic to it in Multiple-revisions mode. Old revision is kept; on failure the old revision is reactivated. Rollback path reactivates a previous revision. |
+| `create_app` | `app`, `image` (repo:tag or repo@sha256:…), `target_port` (default 8080), `cpu_cores` (default 0.25), `memory` (default 0.5Gi), `min_replicas` (default 0), `max_replicas` (default 1), `external_ingress` (default true), `env_vars` (plain values only, no secrets) | Creates a new Container App in the sandbox RG from an image already in ACR, joined to the shared environment (`AZURE_CONTAINERAPPS_ENVIRONMENT`), running with the MCP server's user-assigned identity (`AZURE_IDENTITY_ID`) as both app identity and registry identity. HTTP redirects to HTTPS. Refuses if the app already exists (use `swap_image` then). Blocks until the first revision is healthy (create up to ~5 min + health wait up to ~3 min); a client timeout does not stop the create, so check `get_app` before retrying. |
 | `tag_image` | `repository`, `source_tag` or `source_digest`, `new_tag` | Server-side retag in ACR (ARM ImportImage, no Docker). Returns repo, tag, digest, created time |
 | `build_image_from_repo` | `repo_url` (public GitHub), `ref` (default `main`), `dockerfile` (default `Dockerfile`), `context` (must be `.`), `repository`, `tag` (**required**) | Schedules an ACR Task build via the Azure SDK (direct ARM `scheduleRun` call, so the run ID is returned synchronously). Returns `job_id` + image immediately; digest appears in `get_job` once the build succeeds |
 | `get_job` | `job_id` | ACR run status, terminal or not, output images (tag + digest), created/finished times |
@@ -71,6 +72,8 @@ Every image, first or new, must always have a tag so it can be tracked.
 - `tag_image` rejects `latest` as the new tag.
 - `swap_image` rejects the `latest` tag, and a digest-only image is looked up
   in ACR first: if it has no tag, the swap is refused with "run tag_image first".
+- `create_app` enforces the same rule: a tag resolves to a digest, a
+  digest-only image must already have a tag or the create is refused.
 - What actually runs is always digest-pinned; the tag is what makes it trackable.
 
 ### Custom domains (added Dec 10, 2026 — implemented, not yet live-verified)
@@ -106,8 +109,8 @@ SDK limits (armappcontainers v1.1.0, ARM api-version 2022-03-01):
   verification id and DNS records when the environment read fails —
   only the static IP (apex A record) is missing.
 
-Approval required (Foundry playground) on: `swap_image`, `tag_image`,
-`build_image_from_repo`, `bind_custom_domain` (all mutating).
+Approval required (Foundry playground) on: `swap_image`, `create_app`,
+`tag_image`, `build_image_from_repo`, `bind_custom_domain` (all mutating).
 Read-only: `list_apps`, `get_app`, `get_app_images`, `get_job`,
 `wait_job`, `get_logs`, `get_domain_verification_id`,
 `get_domain_status`.
@@ -122,25 +125,29 @@ cannot find the identity). All are set by `deploy.ps1`. Optional:
 tag or build into; default `azsandbox-mcp`, the server's own image —
 one registry is shared by the server and the sandbox, so this guards it),
 `AZURE_LOG_ANALYTICS_WORKSPACE_ID` (`get_logs` only),
-`AZURE_CONTAINERAPPS_ENVIRONMENT` (reserved for a future `create_app`).
+`AZURE_CONTAINERAPPS_ENVIRONMENT` (the shared environment `create_app`
+joins) and `AZURE_IDENTITY_ID` (the user-assigned identity `create_app`
+assigns to new apps and uses to pull from ACR).
 If Azure env is missing, the new tools return an error naming the missing
 variable(s); `echo`/`wait`/`healthz` keep working without any Azure config.
 Auth is `DefaultAzureCredential` (managed identity in Azure; Azure CLI /
 env credentials locally).
 
 ### Not yet done (deliberately out of this change)
-- `create_app` / `delete_app` / `scale_app` / `list_images` — next slice.
-  (`swap_image` covers the deploy-an-image-to-an-existing-app case.)
+- `delete_app` / `scale_app` / `list_images` — next slice.
 - Private GitHub repos for `build_image_from_repo` (needs a stored token).
-- `swap_image` still blocks (up to ~8 min worst case) inside one tool call;
-  making it async (job_id + poll, like builds) is the next improvement.
+- `swap_image` and `create_app` still block (up to ~8 min worst case)
+  inside one tool call; making them async (job_id + poll, like builds)
+  is the next improvement. A client with a short timeout should treat
+  a timeout as "check `get_app`", not as "it failed".
 
 ### Still to verify (needs TJ's deployed env)
 1. Set the env vars on `ca-<prefix>-mcp` (see README), redeploy.
-2. `tools/call list_apps` returns the sandbox apps (empty list is fine if none exist yet).
-3. `build_image_from_repo` on a small public repo → `wait_job` → `Succeeded` with a digest.
-4. `swap_image` on a test app → new revision healthy, old revision still listed by `get_app_images`.
-5. `tag_image` + `get_logs` against a real app.
+2. `tools/call list_apps` returns the sandbox apps (empty list is fine if none exist yet). **Verified live Dec 10, 2026 via Marley: `rg-azsbx-sandbox`, 0 apps.**
+3. `build_image_from_repo` on a small public repo → `wait_job` → `Succeeded` with a digest. **Verified live Dec 10, 2026 via Marley: pata-website `initial-concept`, job `ca3`, Succeeded in ~20s, digest `sha256:5d82d583…`.**
+4. `create_app` from the built image → app URL serving traffic, first revision healthy. (Needs a redeploy of the MCP server first — `create_app` was added Dec 10, after the live `3def9af` deploy — plus `grant-roles.ps1` for Managed Identity Operator on the identity.)
+5. `swap_image` on a test app → new revision healthy, old revision still listed by `get_app_images`.
+6. `tag_image` + `get_logs` against a real app.
 6. Custom domains, on a test app with a subdomain you control:
    a. `get_domain_verification_id` returns a verification id and the
       CNAME + TXT records; create them at your DNS provider.
@@ -188,3 +195,22 @@ env credentials locally).
   an old revision does not route traffic there in Single mode).
 - **bind_custom_domain** adds the hostname (TLS disabled) before requesting
   the managed certificate, matching `az containerapp hostname bind`.
+
+## create_app (Dec 10, 2026)
+- New tool in `cmd/server/tools_create.go`, following the `swap_image`
+  patterns (tag → digest resolution, `waitRevisionHealthy`, `BeginCreateOrUpdate`
+  poller). It creates the app with the MCP server's own user-assigned
+  identity as app identity and registry identity, so no password is
+  involved. External ingress on, HTTP → HTTPS, scale to zero by default.
+- Two deploy-side changes come with it: `deploy.ps1` now sets
+  `AZURE_IDENTITY_ID` (the identity's resource id, from
+  `.azsandbox.local.json`), and `grant-roles.ps1` now grants Managed
+  Identity Operator on the identity itself, which `create_app` needs
+  to attach the identity to a new app. Without that role the create
+  fails with a 403 on the identity assignment — re-run
+  `grant-roles.ps1` and retry. The identity cannot look the identity
+  id up by itself: it has no role on the host RG, so the id has to
+  come from an env var.
+- First live use will be the PATA site: `pata-website:initial-concept`
+  is already built in ACR; `create_app` with `target_port` 80 will
+  run it once the MCP server is redeployed with this tool.
