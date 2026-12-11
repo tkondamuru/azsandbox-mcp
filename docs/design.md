@@ -223,12 +223,19 @@ env credentials locally).
 - **get_logs** queries `ContainerAppConsoleLogs_CL` (the `_s` columns belong
   to that table, not `ContainerAppConsoleLogs`).
 - **swap_image**: the whole rollout runs on a context detached from the MCP
-  request, so a client timeout/disconnect cannot cancel it mid-flight —
-  before this (Dec 11, 2026, pata-website rich-v2), the cancelled health
-  wait fell into the restore path and reactivated the old revision,
-  silently undoing a good swap: photos worked, then the old
-  broken-images revision was serving again after a container restart.
-  Restore-on-failure still runs detached too. Shorter revision suffix
+  request, so a client timeout/disconnect cannot cancel it mid-flight.
+  The old revision is reactivated ONLY when Azure positively reports the
+  update or the new revision as Failed/Canceled (`errProvisioningFailed`);
+  a wait timing out or a traffic poll not confirming leaves the new
+  revision in place and returns an "unconfirmed, check get_app_images"
+  error. Two silent rollbacks taught this on Dec 11, 2026 (pata-website
+  rich-v2, then rich-v3): the new revision was verified live, then a
+  wait timed out — the app provisioning state lags the revision, which
+  serves while the app still reports Updating — and the old
+  restore-on-any-error path reactivated the previous revision.
+  `waitAppRevision` therefore succeeds as soon as the new revision
+  appears, without waiting for app provisioning Succeeded. Every rollout
+  stage is logged server-side. Shorter revision suffix
   (tag ≤16 chars + base-36 time); in Single revision mode a rollback
   redeploys the old revision's image as a new revision. Note the Dec 11
   observation: the restore's ActivateRevision DID make the old revision

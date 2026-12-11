@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"sort"
@@ -487,17 +489,25 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 	}, nil
 }
 
+// errProvisioningFailed marks the one rollout outcome that justifies
+// reactivating the old revision: Azure positively reported the update or
+// the new revision as Failed/Canceled. Every other failure — a wait
+// timing out, a traffic poll not confirming, the detached context
+// expiring — leaves the new revision in place, because by then it is
+// usually already serving (pata-website rich-v3, Dec 11, 2026: verified
+// live, then silently rolled back when a wait timed out and the old
+// restore-on-any-error path reactivated the previous revision).
+var errProvisioningFailed = errors.New("provisioning failed")
+
 // rolloutImage PATCHes the app's template to a new image (creating a new
-// revision), waits for it to be healthy and serving, and on any failure
-// restores the old revision. The whole rollout runs on a context detached
-// from the MCP request: a swap takes longer than a client timeout, and a
-// client disconnect must not cancel it mid-flight. Before this, the
-// cancelled health wait fell into the restore path and reactivated the
-// old revision, silently undoing a good swap — pata-website rich-v2 on
-// Dec 11, 2026: photos worked, then the old broken-images revision was
-// serving again after the container restarted. Like create_app, the work
-// continues server-side after a client timeout; verify the outcome with
-// get_app_images.
+// revision), waits for it to be healthy and serving, and reactivates the
+// old revision ONLY if Azure reports the update or the new revision as
+// Failed/Canceled (errProvisioningFailed). The whole rollout runs on a
+// context detached from the MCP request: a swap takes longer than a
+// client timeout, and a client disconnect must not cancel it mid-flight.
+// Like create_app, the work continues server-side after a client
+// timeout; verify the outcome with get_app_images. Every stage is logged
+// because the client often is not there to receive the result.
 func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.ContainerApp, app, image, suffixTag, oldRevision string) (newRevision, newRevURL string, err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Minute)
 	defer cancel()
@@ -518,7 +528,8 @@ func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.C
 	template.Containers[0].Image = to.Ptr(image)
 	template.RevisionSuffix = to.Ptr(revisionSuffix(suffixTag))
 
-	restore := func() {
+	restore := func(reason error) {
+		log.Printf("swap app=%s restoring old revision %q: %v", app, oldRevision, reason)
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
 		defer cancel()
 		if oldRevision != "" {
@@ -535,27 +546,46 @@ func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.C
 	// rich-v1. Fields the PATCH does not mention are preserved, so the
 	// app's workload profile, ingress, registries, secrets and custom
 	// domains stay exactly as they are.
+	log.Printf("swap app=%s image=%s old_revision=%q starting", app, image, oldRevision)
 	if err := c.patchAppTemplate(ctx, app, &template); err != nil {
+		log.Printf("swap app=%s patch failed: %v", app, err)
 		return "", "", fmt.Errorf("could not start image swap for app %q: %w", app, err)
 	}
 	newRevision, err = waitAppRevision(ctx, c, app, oldRevision, 5*time.Minute)
 	if err != nil {
-		restore()
-		return "", "", fmt.Errorf("image swap for app %q did not complete (old revision %q was kept/reactivated): %w", app, oldRevision, err)
+		if errors.Is(err, errProvisioningFailed) {
+			restore(err)
+			return "", "", fmt.Errorf("image swap for app %q failed in Azure (old revision %q was reactivated): %w", app, oldRevision, err)
+		}
+		// A wait that merely timed out must not undo the swap: the new
+		// revision may already be serving even though Azure's
+		// provisioning state lagged behind it.
+		log.Printf("swap app=%s revision wait ended without a verdict, leaving swap in place: %v", app, err)
+		return "", "", fmt.Errorf("image swap for app %q started but could not be confirmed (%v); the new revision was left in place — check get_app_images before retrying", app, err)
 	}
+	log.Printf("swap app=%s new_revision=%q appeared", app, newRevision)
 
 	// Wait until the new revision reports healthy, then make sure it is the
-	// one serving traffic. On failure, reactivate the old revision and
-	// report — never leave a broken revision as the live one.
+	// one serving traffic. Only a positively failed revision reactivates
+	// the old one; a health wait that times out leaves the new revision
+	// serving rather than rolling back a swap that may be fine.
 	healthy, healthErr := waitRevisionHealthy(ctx, c, app, newRevision, 3*time.Minute)
 	if !healthy {
-		restore()
-		return "", "", fmt.Errorf("new revision %q did not become healthy (%v); old revision %q was reactivated", newRevision, healthErr, oldRevision)
+		if errors.Is(healthErr, errProvisioningFailed) {
+			restore(healthErr)
+			return "", "", fmt.Errorf("new revision %q failed to provision (%v); old revision %q was reactivated", newRevision, healthErr, oldRevision)
+		}
+		log.Printf("swap app=%s new_revision=%q health unconfirmed, leaving swap in place: %v", app, newRevision, healthErr)
+		return newRevision, "", fmt.Errorf("new revision %q was created but its health could not be confirmed (%v); it was left in place — check get_app_images before retrying", newRevision, healthErr)
 	}
+	log.Printf("swap app=%s new_revision=%q healthy", app, newRevision)
 	if err := c.ensureRevisionTraffic(ctx, app, newRevision); err != nil {
-		restore()
-		return "", "", fmt.Errorf("new revision %q is healthy but traffic could not be shifted to it (%v); old revision %q was reactivated", newRevision, err, oldRevision)
+		// The revision is healthy; a traffic bookkeeping failure is not a
+		// reason to roll back to the old image.
+		log.Printf("swap app=%s new_revision=%q healthy but traffic shift unconfirmed: %v", app, newRevision, err)
+		return newRevision, "", fmt.Errorf("new revision %q is healthy but the traffic shift could not be confirmed (%v); it was left in place — check get_app_images before retrying", newRevision, err)
 	}
+	log.Printf("swap app=%s new_revision=%q serving", app, newRevision)
 
 	readCtx := context.WithoutCancel(ctx)
 	if rev, err := revisionsClient.GetRevision(readCtx, c.cfg.SandboxRG, app, newRevision, nil); err == nil && rev.Properties != nil {
@@ -602,9 +632,14 @@ func (c *azureClients) patchAppTemplate(ctx context.Context, app string, templat
 }
 
 // waitAppRevision polls the app until a new revision appears
-// (latestRevisionName changes from oldRevision) with provisioning
-// Succeeded, or the timeout expires. A GET works at the SDK's
-// 2022-03-01 — only writes are rejected at that version.
+// (latestRevisionName changes from oldRevision), or the timeout expires.
+// It does NOT wait for the app provisioning state to reach Succeeded:
+// that state lags the revision itself, which can already be healthy and
+// serving while the app still reports Updating — waiting on it timed out
+// and (via the old restore path) rolled back good swaps. A Failed or
+// Canceled provisioning state is the only fatal outcome and wraps
+// errProvisioningFailed. A GET works at the SDK's 2022-03-01 — only
+// writes are rejected at that version.
 func waitAppRevision(ctx context.Context, clients *azureClients, app, oldRevision string, timeout time.Duration) (string, error) {
 	appsClient, err := clients.appsClient()
 	if err != nil {
@@ -622,9 +657,9 @@ func waitAppRevision(ctx context.Context, clients *azureClients, app, oldRevisio
 			latest := strVal(resp.Properties.LatestRevisionName)
 			last = latest + " (" + state + ")"
 			if strings.EqualFold(state, "Failed") || strings.EqualFold(state, "Canceled") {
-				return "", fmt.Errorf("app %q update ended in state %s", app, state)
+				return "", fmt.Errorf("%w: app %q update ended in state %s", errProvisioningFailed, app, state)
 			}
-			if strings.EqualFold(state, "Succeeded") && latest != "" && latest != oldRevision {
+			if latest != "" && latest != oldRevision {
 				return latest, nil
 			}
 		}
@@ -698,7 +733,7 @@ func waitRevisionHealthy(ctx context.Context, clients *azureClients, app, revisi
 				return true, nil
 			}
 			if state == "Failed" || state == "Canceled" {
-				return false, fmt.Errorf("revision provisioning state is %s (health %s): %s", state, health, strVal(resp.Properties.ProvisioningError))
+				return false, fmt.Errorf("%w: revision provisioning state is %s (health %s): %s", errProvisioningFailed, state, health, strVal(resp.Properties.ProvisioningError))
 			}
 			lastErr = fmt.Errorf("provisioning state %s, health %s", state, health)
 		}
