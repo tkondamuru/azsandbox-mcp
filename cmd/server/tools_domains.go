@@ -723,10 +723,7 @@ func (c *azureClients) patchCustomDomain(ctx context.Context, app, domain string
 	}
 	delete(ingress, "fqdn") // read-only
 
-	entry := map[string]any{"name": domain, "bindingType": string(bindingType)}
-	if certificateID != "" {
-		entry["certificateId"] = certificateID
-	}
+	entry := customDomainEntry(domain, bindingType, certificateID)
 	var domains []any
 	found := false
 	if existing, ok := ingress["customDomains"].([]any); ok {
@@ -756,7 +753,27 @@ func (c *azureClients) patchCustomDomain(ctx context.Context, app, domain string
 	if status != http.StatusOK && status != http.StatusAccepted && status != http.StatusCreated {
 		return armError(status, raw, fmt.Sprintf("binding %q to app %q", domain, app))
 	}
-	return c.waitCustomDomainApplied(ctx, app, domain, string(bindingType), certificateID, 5*time.Minute)
+	// A Disabled entry carries no certificateId (see customDomainEntry),
+	// so wait for the entry without one — waiting for a certificate on
+	// a Disabled binding would time out.
+	waitCertID := certificateID
+	if bindingType == armappcontainers.BindingTypeDisabled {
+		waitCertID = ""
+	}
+	return c.waitCustomDomainApplied(ctx, app, domain, string(bindingType), waitCertID, 5*time.Minute)
+}
+
+// customDomainEntry builds one custom-domain entry for the ingress
+// customDomains list. Azure rejects a certificateId on a Disabled
+// binding ("CertificateId is not allowed when binding is disabled"),
+// so the id is only sent with SNI — a Disabled entry never carries
+// one, even while its managed certificate is still issuing.
+func customDomainEntry(domain string, bindingType armappcontainers.BindingType, certificateID string) map[string]any {
+	entry := map[string]any{"name": domain, "bindingType": string(bindingType)}
+	if certificateID != "" && bindingType != armappcontainers.BindingTypeDisabled {
+		entry["certificateId"] = certificateID
+	}
+	return entry
 }
 
 // waitCustomDomainApplied polls the app (direct ARM) until the PATCH has

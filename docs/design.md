@@ -172,7 +172,15 @@ env credentials locally).
       analysis response is FLAT, not nested under "properties", so
       unmarshalling it into the SDK type silently yielded nil
       Properties and the bind still failed bare — the tool now
-      parses the flat shape and maps it onto the SDK type.**
+      parses the flat shape and maps it onto the SDK type.** Third
+      issue (Dec 11, 2026, still to redeploy + retest): with the DNS
+      gate passing, the bind's final PATCH sent Disabled + the managed
+      certificate id, which Azure rejects ("CertificateId is not
+      allowed when binding is disabled") — the hostname was already
+      registered Disabled and the cert was already Pending, so the
+      fix drops certificateId from Disabled entries (and waits
+      without it); a later bind flips to SNI once the cert is
+      Succeeded.
    c. `get_domain_status` → `certificate_pending` while DigiCert
       issues, then `secured`; `https://<domain>` serves the app.
    d. If any environment/managed-certificate call comes back 403,

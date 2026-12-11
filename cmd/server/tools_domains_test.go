@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/appcontainers/armappcontainers"
 )
 
 // The 2024-03-01 listCustomHostNameAnalysis response is FLAT
@@ -77,5 +79,35 @@ func TestAnalysisDetailShowsWhatAzureSees(t *testing.T) {
 		if !strings.Contains(detail, want) {
 			t.Errorf("analysisDetail missing %q in:\n%s", want, detail)
 		}
+	}
+}
+
+// Azure rejects a certificateId on a Disabled binding
+// ("CertificateId is not allowed when binding is disabled") — the
+// bind failed on exactly this on Dec 11, 2026, after the DNS gate
+// finally passed: the final PATCH sent Disabled + the managed
+// certificate id. A Disabled entry must never carry one.
+func TestCustomDomainEntryDropsCertIDWhenDisabled(t *testing.T) {
+	certID := "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/managedEnvironments/env/managedCertificates/pata-kondulabs-app"
+
+	disabled := customDomainEntry("pata.kondulabs.app", armappcontainers.BindingTypeDisabled, certID)
+	if _, ok := disabled["certificateId"]; ok {
+		t.Errorf("Disabled entry carries certificateId: %v", disabled)
+	}
+	if disabled["bindingType"] != "Disabled" {
+		t.Errorf("Disabled entry bindingType = %v", disabled["bindingType"])
+	}
+
+	sni := customDomainEntry("pata.kondulabs.app", armappcontainers.BindingTypeSniEnabled, certID)
+	if sni["certificateId"] != certID {
+		t.Errorf("SNI entry certificateId = %v, want %q", sni["certificateId"], certID)
+	}
+	if sni["bindingType"] != "SniEnabled" {
+		t.Errorf("SNI entry bindingType = %v", sni["bindingType"])
+	}
+
+	noCert := customDomainEntry("pata.kondulabs.app", armappcontainers.BindingTypeSniEnabled, "")
+	if _, ok := noCert["certificateId"]; ok {
+		t.Errorf("SNI entry without a certificate id carries one: %v", noCert)
 	}
 }
