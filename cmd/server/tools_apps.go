@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -422,11 +421,11 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 			if _, err := revisionsClient.ActivateRevision(ctx, clients.cfg.SandboxRG, in.App, in.RollbackToRevision, nil); err != nil {
 				return nil, SwapImageOut{}, fmt.Errorf("could not activate revision %q: %w", in.RollbackToRevision, err)
 			}
-			if err := clients.ensureRevisionTraffic(ctx, in.App, in.RollbackToRevision); err != nil {
+			if err := clients.shiftRevisionTraffic(ctx, in.App, in.RollbackToRevision); err != nil {
 				return nil, SwapImageOut{}, fmt.Errorf("revision %q activated but traffic could not be shifted to it (old revision may still serve traffic): %w", in.RollbackToRevision, err)
 			}
 			out.NewRevision = in.RollbackToRevision
-			out.Status = "rolled back: previous revision reactivated and given 100% traffic"
+			out.Status = "rolled back: previous revision reactivated and traffic shifted to it; confirm with get_app_images"
 			return nil, out, nil
 		}
 
@@ -440,12 +439,12 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 		if suffixTag == "" {
 			suffixTag = "rollback"
 		}
-		newRevision, newRevURL, err := clients.rolloutImage(ctx, appResp.ContainerApp, in.App, rollbackImage, suffixTag, oldRevision)
+		newRevision, err := clients.startRollout(ctx, appResp.ContainerApp, in.App, rollbackImage, suffixTag, false)
 		if err != nil {
 			return nil, SwapImageOut{}, err
 		}
-		out.NewRevision, out.NewRevisionURL = newRevision, newRevURL
-		out.Status = "rolled back: the image of revision " + in.RollbackToRevision + " was redeployed as a new revision (single revision mode)"
+		out.NewRevision = newRevision
+		out.Status = "rollback started: the image of revision " + in.RollbackToRevision + " is rolling out as new revision " + newRevision + " (single revision mode); confirm health with get_app_images"
 		return nil, out, nil
 	}
 
@@ -477,7 +476,7 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 	}
 	newImage := ref.String(clients.cfg.acrLoginServer())
 
-	newRevision, newRevURL, err := clients.rolloutImage(ctx, appResp.ContainerApp, in.App, newImage, ref.Tag, oldRevision)
+	newRevision, err := clients.startRollout(ctx, appResp.ContainerApp, in.App, newImage, ref.Tag, multipleMode)
 	if err != nil {
 		return nil, SwapImageOut{}, err
 	}
@@ -485,58 +484,42 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 		App: in.App, URL: url,
 		OldImage: oldImage, OldTag: oldRef.Tag, OldDigest: oldRef.Digest, OldRevision: oldRevision,
 		NewImage: newImage, NewTag: ref.Tag, NewDigest: ref.Digest, NewRevision: newRevision,
-		NewRevisionURL: newRevURL, Status: "swapped: new revision healthy and serving traffic, old revision kept for rollback",
+		Status: "rollout started: new revision " + newRevision + " is provisioning; confirm it is healthy and serving with get_app_images, and roll back with rollback_to_revision if it is not. Old revision kept for rollback",
 	}, nil
 }
 
-// errProvisioningFailed marks the one rollout outcome that justifies
-// reactivating the old revision: Azure positively reported the update or
-// the new revision as Failed/Canceled. Every other failure — a wait
-// timing out, a traffic poll not confirming, the detached context
-// expiring — leaves the new revision in place, because by then it is
-// usually already serving (pata-website rich-v3, Dec 11, 2026: verified
-// live, then silently rolled back when a wait timed out and the old
-// restore-on-any-error path reactivated the previous revision).
-var errProvisioningFailed = errors.New("provisioning failed")
-
-// rolloutImage PATCHes the app's template to a new image (creating a new
-// revision), waits for it to be healthy and serving, and reactivates the
-// old revision ONLY if Azure reports the update or the new revision as
-// Failed/Canceled (errProvisioningFailed). The whole rollout runs on a
-// context detached from the MCP request: a swap takes longer than a
-// client timeout, and a client disconnect must not cancel it mid-flight.
-// Like create_app, the work continues server-side after a client
-// timeout; verify the outcome with get_app_images. Every stage is logged
-// because the client often is not there to receive the result.
-func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.ContainerApp, app, image, suffixTag, oldRevision string) (newRevision, newRevURL string, err error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Minute)
-	defer cancel()
-	revisionsClient, err := c.revisionsClient()
-	if err != nil {
-		return "", "", err
-	}
-
+// startRollout begins swapping an app to a new image and returns as soon
+// as Azure accepts the update — it does not wait for the new revision to
+// provision or go healthy, and it never rolls anything back on its own.
+//
+// Updating a container is two detached steps (TJ's design, Dec 11, 2026,
+// after two silent rollbacks): build_image_from_repo returns a job_id to
+// poll with get_job, and swap_image returns the new revision name to
+// poll with get_app_images. The caller checks status between steps and
+// only swaps on success; if the new revision turns out unhealthy, the
+// caller rolls back explicitly with rollback_to_revision. No step blocks
+// on a hard-coded wait, so no client timeout can strand or undo a swap:
+// the previous blocking design waited on Azure's app provisioning state,
+// which lags the revision itself, timed out, and its restore path
+// reactivated the old revision minutes after a verified-good swap
+// (pata-website rich-v2 and rich-v3, Dec 11, 2026).
+//
+// The returned revision name is "<app>--<suffix>" with the suffix this
+// call generated, so it is known without polling Azure for it.
+func (c *azureClients) startRollout(ctx context.Context, live armappcontainers.ContainerApp, app, image, suffixTag string, multipleMode bool) (newRevision string, err error) {
 	// PATCH only the template (fetched live, image changed, revision suffix
 	// bumped so a new revision is created). Configuration is left out of the
 	// body entirely, so ingress (including TCP exposedPort, which this older
 	// SDK cannot represent), registries, secrets and custom domains are
 	// untouched. Env vars, resources and scale come from the live template.
 	if live.Properties == nil || live.Properties.Template == nil || len(live.Properties.Template.Containers) == 0 || live.Properties.Template.Containers[0] == nil {
-		return "", "", fmt.Errorf("app %q has no container template to update", app)
+		return "", fmt.Errorf("app %q has no container template to update", app)
 	}
 	template := *live.Properties.Template
 	template.Containers[0].Image = to.Ptr(image)
-	template.RevisionSuffix = to.Ptr(revisionSuffix(suffixTag))
-
-	restore := func(reason error) {
-		log.Printf("swap app=%s restoring old revision %q: %v", app, oldRevision, reason)
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
-		defer cancel()
-		if oldRevision != "" {
-			_, _ = revisionsClient.ActivateRevision(cctx, c.cfg.SandboxRG, app, oldRevision, nil)
-			_ = c.ensureRevisionTraffic(cctx, app, oldRevision)
-		}
-	}
+	suffix := revisionSuffix(suffixTag)
+	template.RevisionSuffix = to.Ptr(suffix)
+	newRevision = app + "--" + suffix
 
 	// Direct ARM PATCH at containerAppsAPIVersion (2024-03-01), NOT the
 	// SDK's BeginUpdate: the SDK pins 2022-03-01, and Azure rejects
@@ -546,54 +529,23 @@ func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.C
 	// rich-v1. Fields the PATCH does not mention are preserved, so the
 	// app's workload profile, ingress, registries, secrets and custom
 	// domains stay exactly as they are.
-	log.Printf("swap app=%s image=%s old_revision=%q starting", app, image, oldRevision)
+	log.Printf("swap app=%s image=%s new_revision=%q starting rollout", app, image, newRevision)
 	if err := c.patchAppTemplate(ctx, app, &template); err != nil {
 		log.Printf("swap app=%s patch failed: %v", app, err)
-		return "", "", fmt.Errorf("could not start image swap for app %q: %w", app, err)
+		return "", fmt.Errorf("could not start image swap for app %q: %w", app, err)
 	}
-	newRevision, err = waitAppRevision(ctx, c, app, oldRevision, 5*time.Minute)
-	if err != nil {
-		if errors.Is(err, errProvisioningFailed) {
-			restore(err)
-			return "", "", fmt.Errorf("image swap for app %q failed in Azure (old revision %q was reactivated): %w", app, oldRevision, err)
-		}
-		// A wait that merely timed out must not undo the swap: the new
-		// revision may already be serving even though Azure's
-		// provisioning state lagged behind it.
-		log.Printf("swap app=%s revision wait ended without a verdict, leaving swap in place: %v", app, err)
-		return "", "", fmt.Errorf("image swap for app %q started but could not be confirmed (%v); the new revision was left in place — check get_app_images before retrying", app, err)
-	}
-	log.Printf("swap app=%s new_revision=%q appeared", app, newRevision)
-
-	// Wait until the new revision reports healthy, then make sure it is the
-	// one serving traffic. Only a positively failed revision reactivates
-	// the old one; a health wait that times out leaves the new revision
-	// serving rather than rolling back a swap that may be fine.
-	healthy, healthErr := waitRevisionHealthy(ctx, c, app, newRevision, 3*time.Minute)
-	if !healthy {
-		if errors.Is(healthErr, errProvisioningFailed) {
-			restore(healthErr)
-			return "", "", fmt.Errorf("new revision %q failed to provision (%v); old revision %q was reactivated", newRevision, healthErr, oldRevision)
-		}
-		log.Printf("swap app=%s new_revision=%q health unconfirmed, leaving swap in place: %v", app, newRevision, healthErr)
-		return newRevision, "", fmt.Errorf("new revision %q was created but its health could not be confirmed (%v); it was left in place — check get_app_images before retrying", newRevision, healthErr)
-	}
-	log.Printf("swap app=%s new_revision=%q healthy", app, newRevision)
-	if err := c.ensureRevisionTraffic(ctx, app, newRevision); err != nil {
-		// The revision is healthy; a traffic bookkeeping failure is not a
-		// reason to roll back to the old image.
-		log.Printf("swap app=%s new_revision=%q healthy but traffic shift unconfirmed: %v", app, newRevision, err)
-		return newRevision, "", fmt.Errorf("new revision %q is healthy but the traffic shift could not be confirmed (%v); it was left in place — check get_app_images before retrying", newRevision, err)
-	}
-	log.Printf("swap app=%s new_revision=%q serving", app, newRevision)
-
-	readCtx := context.WithoutCancel(ctx)
-	if rev, err := revisionsClient.GetRevision(readCtx, c.cfg.SandboxRG, app, newRevision, nil); err == nil && rev.Properties != nil {
-		if fqdn := strVal(rev.Properties.Fqdn); fqdn != "" {
-			newRevURL = "https://" + fqdn
+	if multipleMode {
+		// Multiple mode: point ingress traffic at the new revision now
+		// (one PATCH, no confirmation poll — get_app_images shows the
+		// weights). Single mode needs nothing: traffic follows the
+		// latest revision.
+		if err := c.shiftRevisionTraffic(ctx, app, newRevision); err != nil {
+			log.Printf("swap app=%s new_revision=%q started but traffic shift failed: %v", app, newRevision, err)
+			return newRevision, fmt.Errorf("rollout of revision %q started but traffic could not be shifted to it (%v); check get_app_images", newRevision, err)
 		}
 	}
-	return newRevision, newRevURL, nil
+	log.Printf("swap app=%s new_revision=%q rollout started", app, newRevision)
+	return newRevision, nil
 }
 
 // templatePatchBody builds the direct-ARM PATCH body for a template
@@ -614,7 +566,7 @@ func templatePatchBody(template *armappcontainers.Template) (map[string]any, err
 }
 
 // patchAppTemplate PATCHes an app's template via direct ARM at
-// containerAppsAPIVersion. See rolloutImage for why the SDK's
+// containerAppsAPIVersion. See startRollout for why the SDK's
 // BeginUpdate (2022-03-01) must not be used for this write.
 func (c *azureClients) patchAppTemplate(ctx context.Context, app string, template *armappcontainers.Template) error {
 	body, err := templatePatchBody(template)
@@ -629,47 +581,6 @@ func (c *azureClients) patchAppTemplate(ctx context.Context, app string, templat
 		return armError(status, raw, fmt.Sprintf("updating app %q", app))
 	}
 	return nil
-}
-
-// waitAppRevision polls the app until a new revision appears
-// (latestRevisionName changes from oldRevision), or the timeout expires.
-// It does NOT wait for the app provisioning state to reach Succeeded:
-// that state lags the revision itself, which can already be healthy and
-// serving while the app still reports Updating — waiting on it timed out
-// and (via the old restore path) rolled back good swaps. A Failed or
-// Canceled provisioning state is the only fatal outcome and wraps
-// errProvisioningFailed. A GET works at the SDK's 2022-03-01 — only
-// writes are rejected at that version.
-func waitAppRevision(ctx context.Context, clients *azureClients, app, oldRevision string, timeout time.Duration) (string, error) {
-	appsClient, err := clients.appsClient()
-	if err != nil {
-		return "", err
-	}
-	deadline := time.Now().Add(timeout)
-	var last string
-	for time.Now().Before(deadline) {
-		resp, err := appsClient.Get(ctx, clients.cfg.SandboxRG, app, nil)
-		if err == nil && resp.Properties != nil {
-			state := ""
-			if resp.Properties.ProvisioningState != nil {
-				state = string(*resp.Properties.ProvisioningState)
-			}
-			latest := strVal(resp.Properties.LatestRevisionName)
-			last = latest + " (" + state + ")"
-			if strings.EqualFold(state, "Failed") || strings.EqualFold(state, "Canceled") {
-				return "", fmt.Errorf("%w: app %q update ended in state %s", errProvisioningFailed, app, state)
-			}
-			if latest != "" && latest != oldRevision {
-				return latest, nil
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(5 * time.Second):
-		}
-	}
-	return "", fmt.Errorf("no new revision appeared for app %q within %s (latest %q); check get_app_images before retrying", app, timeout, last)
 }
 
 func currentAppImage(app *armappcontainers.ContainerApp) string {
@@ -733,7 +644,7 @@ func waitRevisionHealthy(ctx context.Context, clients *azureClients, app, revisi
 				return true, nil
 			}
 			if state == "Failed" || state == "Canceled" {
-				return false, fmt.Errorf("%w: revision provisioning state is %s (health %s): %s", errProvisioningFailed, state, health, strVal(resp.Properties.ProvisioningError))
+				return false, fmt.Errorf("revision provisioning state is %s (health %s): %s", state, health, strVal(resp.Properties.ProvisioningError))
 			}
 			lastErr = fmt.Errorf("provisioning state %s, health %s", state, health)
 		}
@@ -746,60 +657,23 @@ func waitRevisionHealthy(ctx context.Context, clients *azureClients, app, revisi
 	return false, fmt.Errorf("timed out after %s waiting for revision to become healthy: %v", timeout, lastErr)
 }
 
-// ensureRevisionTraffic makes sure the given revision is the one serving
-// traffic. In Single revisions mode activation alone does it, so this is a
-// no-op there. In Multiple mode it shifts 100% of ingress traffic to the
-// revision (the slot swap).
-func (c *azureClients) ensureRevisionTraffic(ctx context.Context, app, revision string) error {
-	appsClient, err := c.appsClient()
-	if err != nil {
-		return err
-	}
-	resp, err := appsClient.Get(ctx, c.cfg.SandboxRG, app, nil)
-	if err != nil {
-		return err
-	}
-	if resp.Properties == nil || resp.Properties.Configuration == nil {
-		return nil
-	}
-	mode := ""
-	if resp.Properties.Configuration.ActiveRevisionsMode != nil {
-		mode = string(*resp.Properties.Configuration.ActiveRevisionsMode)
-	}
-	if !strings.EqualFold(mode, "Multiple") {
-		return nil // Single mode: activation is enough.
-	}
+// shiftRevisionTraffic points 100% of ingress traffic at the given
+// revision with one PATCH and returns — no confirmation poll, matching
+// the detached-steps design: get_app_images shows the resulting weights.
+// Only meaningful in Multiple revisions mode; in Single mode traffic
+// follows the latest revision and callers skip this.
+func (c *azureClients) shiftRevisionTraffic(ctx context.Context, app, revision string) error {
 	// Direct ARM PATCH, not the SDK's BeginUpdate (2022-03-01): the
-	// same workload-profile rejection as rolloutImage — a write at
+	// same workload-profile rejection as startRollout — a write at
 	// that version is refused for apps created at 2024-03-01.
-	body := trafficPatchBody(revision)
-	status, raw, err := c.armDo(ctx, http.MethodPatch, c.armAppURL(app), body)
+	status, raw, err := c.armDo(ctx, http.MethodPatch, c.armAppURL(app), trafficPatchBody(revision))
 	if err != nil {
 		return err
 	}
 	if status != http.StatusOK && status != http.StatusAccepted && status != http.StatusCreated {
 		return armError(status, raw, fmt.Sprintf("shifting traffic for app %q", app))
 	}
-	// Poll until the ingress traffic shows this revision at 100%.
-	deadline := time.Now().Add(2 * time.Minute)
-	for time.Now().Before(deadline) {
-		resp, err := appsClient.Get(ctx, c.cfg.SandboxRG, app, nil)
-		if err == nil && resp.Properties != nil && resp.Properties.Configuration != nil &&
-			resp.Properties.Configuration.Ingress != nil {
-			for _, t := range resp.Properties.Configuration.Ingress.Traffic {
-				if t != nil && t.RevisionName != nil && strings.EqualFold(*t.RevisionName, revision) &&
-					t.Weight != nil && *t.Weight == 100 {
-					return nil
-				}
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Second):
-		}
-	}
-	return fmt.Errorf("traffic for app %q did not shift to revision %q within 2m", app, revision)
+	return nil
 }
 
 // trafficPatchBody builds the direct-ARM PATCH body that gives one

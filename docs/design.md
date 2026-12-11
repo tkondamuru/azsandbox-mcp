@@ -58,7 +58,7 @@ the agent moves on; on failure it reactivates the old revision.
 | `list_apps` | — | All Container Apps in the sandbox RG only: name, URL, provisioning state, current image, latest revision, replicas, CPU/memory, min/max replicas |
 | `get_app` | `app` | One app's status, URL, current revision/image, ingress, replicas, scale, env var **names only** (never values) |
 | `get_app_images` | `app` | Current image (tag + digest) + previous images from revision history, newest first, with revision name, active/traffic weight, health, created time |
-| `swap_image` | `app`, `image` (repo:tag or repo@sha256:…) **or** `rollback_to_revision` | Resolves tag → digest via ACR, PATCHes the live template with the digest-pinned image + new revision suffix, waits for the revision to go healthy, shifts 100% traffic to it in Multiple-revisions mode. Old revision is kept; on failure the old revision is reactivated. Rollback path reactivates a previous revision. |
+| `swap_image` | `app`, `image` (repo:tag or repo@sha256:…) **or** `rollback_to_revision` | Resolves tag → digest via ACR, PATCHes the live template with the digest-pinned image + new revision suffix, shifts 100% traffic in Multiple-revisions mode, and returns immediately with the new revision name as the indicator. No health wait, no automatic rollback: the caller polls `get_app_images` and rolls back explicitly if the new revision is unhealthy. Old revision is kept. |
 | `create_app` | `app`, `image` (repo:tag or repo@sha256:…), `transport` (`http` default / `tcp`), `target_port` (default 8080 for http; required for tcp), `exposed_port` (tcp; default = target_port), `external_ingress` (http; default true; tcp always internal), `cpu_cores` (0.25 default … 1.0; memory = 2× CPU), `min_replicas` (default 0), `max_replicas` (default 1, max 3), `env_vars`, `secrets` | Creates a new Container App in the sandbox RG from an image in ACR, joined to the shared environment, running with the **pull-only** apps identity (`AZURE_APPS_IDENTITY_ID`). Created with a direct ARM PUT (api-version 2024-03-01) because the SDK in go.mod predates TCP ingress. Tagged `createdBy=azsandbox-mcp`. Public http apps force HTTPS; internal http apps allow plain HTTP so `http://<app>` works between apps. Refuses if the app exists. Blocks until the first revision is healthy (health `None` = idle scale-to-zero counts as healthy). |
 | `import_public_image` | `source` (e.g. `redis:7.4`), `target_repository?`, `target_tag?` | Copies a public image from docker.io / mcr.microsoft.com / ghcr.io / quay.io into this ACR under an explicit version tag (`:latest` refused, existing tags never overwritten). |
 | `tag_image` | `repository`, `source_tag` or `source_digest`, `new_tag` | Server-side retag in ACR (ARM ImportImage, no Docker). Returns repo, tag, digest, created time |
@@ -150,7 +150,7 @@ env credentials locally).
 ### Not yet done (deliberately out of this change)
 - `delete_app` / `scale_app` / `list_images` — next slice.
 - Private GitHub repos for `build_image_from_repo` (needs a stored token).
-- `swap_image` and `create_app` still block (up to ~8 min worst case)
+- `create_app` still blocks (up to ~8 min worst case); `swap_image` no longer blocks — it returns the new revision name and the caller polls `get_app_images`
   inside one tool call; making them async (job_id + poll, like builds)
   is the next improvement. A client with a short timeout should treat
   a timeout as "check `get_app`", not as "it failed".
@@ -222,24 +222,26 @@ env credentials locally).
   import source defaults to Docker Hub).
 - **get_logs** queries `ContainerAppConsoleLogs_CL` (the `_s` columns belong
   to that table, not `ContainerAppConsoleLogs`).
-- **swap_image**: the whole rollout runs on a context detached from the MCP
-  request, so a client timeout/disconnect cannot cancel it mid-flight.
-  The old revision is reactivated ONLY when Azure positively reports the
-  update or the new revision as Failed/Canceled (`errProvisioningFailed`);
-  a wait timing out or a traffic poll not confirming leaves the new
-  revision in place and returns an "unconfirmed, check get_app_images"
-  error. Two silent rollbacks taught this on Dec 11, 2026 (pata-website
-  rich-v2, then rich-v3): the new revision was verified live, then a
-  wait timed out — the app provisioning state lags the revision, which
-  serves while the app still reports Updating — and the old
-  restore-on-any-error path reactivated the previous revision.
-  `waitAppRevision` therefore succeeds as soon as the new revision
-  appears, without waiting for app provisioning Succeeded. Every rollout
-  stage is logged server-side. Shorter revision suffix
-  (tag ≤16 chars + base-36 time); in Single revision mode a rollback
-  redeploys the old revision's image as a new revision. Note the Dec 11
-  observation: the restore's ActivateRevision DID make the old revision
-  serve again, so do not assume reactivation is traffic-neutral.
+- **swap_image**: updating a container is two detached steps (TJ's design,
+  Dec 11, 2026, after two silent rollbacks): `build_image_from_repo`
+  returns a job_id to poll with `get_job`, and `swap_image` returns the
+  new revision name to poll with `get_app_images`. The caller checks
+  status between steps and only swaps on build success; if the new
+  revision is unhealthy, the caller rolls back explicitly with
+  `rollback_to_revision`. No step blocks on a hard-coded wait, and the
+  server never undoes a swap on its own. The blocking design it replaced
+  waited on Azure's app provisioning state, which lags the revision
+  itself (the revision serves while the app still reports Updating);
+  the wait timed out and its restore path reactivated the old revision
+  minutes after a verified-good swap — pata-website rich-v2 and rich-v3,
+  Dec 11, 2026. A detached-context fix (9bebbcc) and a
+  restore-only-on-positive-failure fix (d2290db) came first; the split
+  removes the waits entirely. Shorter revision suffix
+  (tag ≤16 chars + base-36 time); the revision name is
+  `<app>--<suffix>`, known without polling. In Single revision mode a
+  rollback redeploys the old revision's image as a new revision. Note:
+  ActivateRevision DOES make an old revision serve again, so do not
+  assume reactivation is traffic-neutral.
 - **bind_custom_domain** adds the hostname (TLS disabled) before requesting
   the managed certificate, matching `az containerapp hostname bind`.
 

@@ -127,7 +127,7 @@ func main() {
 	}, getAppImages)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "swap_image",
-		Description: "Swap an app to a new image (repo:tag or repo@sha256:<digest>; tags resolve to a digest so the swap is always digest-pinned). Creates a new revision, waits until it is healthy, shifts traffic to it, and keeps the old revision for rollback. Give rollback_to_revision instead to reactivate a previous revision. Never deploys an untagged digest: a digest-only image must already have a tag in ACR (use tag_image first).",
+		Description: "Start swapping an app to a new image (repo:tag or repo@sha256:<digest>; tags resolve to a digest so the swap is always digest-pinned). Returns immediately with the new revision name as the indicator — it does not wait for provisioning or health, and never rolls back on its own. Updating is two detached steps: build_image_from_repo returns a job_id to poll with get_job; only swap on build success, then poll get_app_images until the new revision is healthy and serving, rolling back explicitly with rollback_to_revision if it is not. Old revision is kept for rollback. Give rollback_to_revision instead to reactivate a previous revision. Never deploys an untagged digest: a digest-only image must already have a tag in ACR (use tag_image first).",
 	}, swapImage)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "create_app",
