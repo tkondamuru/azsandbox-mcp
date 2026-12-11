@@ -222,11 +222,17 @@ env credentials locally).
   import source defaults to Docker Hub).
 - **get_logs** queries `ContainerAppConsoleLogs_CL` (the `_s` columns belong
   to that table, not `ContainerAppConsoleLogs`).
-- **swap_image**: restore-on-failure runs on a context detached from the MCP
-  request (a client disconnect can no longer cancel the rollback); shorter
-  revision suffix (tag ≤16 chars + base-36 time); in Single revision mode a
-  rollback redeploys the old revision's image as a new revision (reactivating
-  an old revision does not route traffic there in Single mode).
+- **swap_image**: the whole rollout runs on a context detached from the MCP
+  request, so a client timeout/disconnect cannot cancel it mid-flight —
+  before this (Dec 11, 2026, pata-website rich-v2), the cancelled health
+  wait fell into the restore path and reactivated the old revision,
+  silently undoing a good swap: photos worked, then the old
+  broken-images revision was serving again after a container restart.
+  Restore-on-failure still runs detached too. Shorter revision suffix
+  (tag ≤16 chars + base-36 time); in Single revision mode a rollback
+  redeploys the old revision's image as a new revision. Note the Dec 11
+  observation: the restore's ActivateRevision DID make the old revision
+  serve again, so do not assume reactivation is traffic-neutral.
 - **bind_custom_domain** adds the hostname (TLS disabled) before requesting
   the managed certificate, matching `az containerapp hostname bind`.
 

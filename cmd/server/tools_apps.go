@@ -489,10 +489,18 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 
 // rolloutImage PATCHes the app's template to a new image (creating a new
 // revision), waits for it to be healthy and serving, and on any failure
-// restores the old revision. Cleanup uses a context detached from the MCP
-// request, so a client disconnect or timeout cannot cancel the restore and
-// leave the app half-swapped.
+// restores the old revision. The whole rollout runs on a context detached
+// from the MCP request: a swap takes longer than a client timeout, and a
+// client disconnect must not cancel it mid-flight. Before this, the
+// cancelled health wait fell into the restore path and reactivated the
+// old revision, silently undoing a good swap — pata-website rich-v2 on
+// Dec 11, 2026: photos worked, then the old broken-images revision was
+// serving again after the container restarted. Like create_app, the work
+// continues server-side after a client timeout; verify the outcome with
+// get_app_images.
 func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.ContainerApp, app, image, suffixTag, oldRevision string) (newRevision, newRevURL string, err error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Minute)
+	defer cancel()
 	revisionsClient, err := c.revisionsClient()
 	if err != nil {
 		return "", "", err
