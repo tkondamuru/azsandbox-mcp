@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -60,6 +61,13 @@ import (
 //     ListCustomHostNameAnalysis (POST .../listCustomHostNameAnalysis),
 //     which reports the CNAME/TXT records Azure can see, whether the
 //     hostname is already verified, and any conflict on the environment.
+//     It is called direct over ARM at api-version 2024-03-01, not
+//     through the SDK: the SDK pins 2022-03-01 for it, and on Dec 10,
+//     2026 that analysis kept reporting "not verified" for
+//     pata.kondulabs.app while the portal's validation passed
+//     instantly for the same DNS records. A failed check now also
+//     surfaces Azure's failure detail and the records Azure can see,
+//     so the error says why instead of just repeating the records.
 //
 // Permissions note: the MCP identity has Contributor on the sandbox
 // resource group only (setup.ps1). The Container App lives there, so
@@ -81,6 +89,16 @@ const (
 	// rejects it, the error from Azure is surfaced verbatim and the
 	// next version to try is 2025-07-01.
 	managedCertAPIVersion = "2024-03-01"
+
+	// hostnameAnalysisAPIVersion is the ARM api-version used for the
+	// direct listCustomHostNameAnalysis REST call. The generated SDK
+	// pins 2022-03-01 for it, and on Dec 10, 2026 that analysis kept
+	// reporting "not verified" for pata.kondulabs.app while the Azure
+	// portal's validation passed instantly for the same DNS records —
+	// so the analysis goes direct at a current version instead. If
+	// live Azure rejects 2024-03-01, the error is surfaced verbatim
+	// and the next version to try is 2025-07-01.
+	hostnameAnalysisAPIVersion = "2024-03-01"
 )
 
 // --- domain validation -------------------------------------------------------
@@ -281,20 +299,62 @@ func (c *azureClients) environmentStaticIP(ctx context.Context, envID string) (s
 	return staticIP, strVal(resp.Location), nil
 }
 
-// analyzeHostname runs ListCustomHostNameAnalysis for a domain. Best
-// effort: a failure is returned as an error for the caller to record,
-// never as a reason to fail a read-only tool outright.
+// analyzeHostname runs ListCustomHostNameAnalysis for a domain via a
+// direct ARM call — NOT the generated SDK. The SDK (armappcontainers
+// v1.1.0) pins api-version 2022-03-01 for this call, and on Dec 10,
+// 2026 that analysis kept reporting "not verified" for
+// pata.kondulabs.app while the Azure portal's own validation passed
+// instantly for the same DNS records. The direct call uses a current
+// api-version so the tool sees the same verdict the portal does.
+// Best effort: a failure is returned as an error for the caller to
+// record, never as a reason to fail a read-only tool outright.
 func (c *azureClients) analyzeHostname(ctx context.Context, app, domain string) (*armappcontainers.CustomHostnameAnalysisResultProperties, error) {
-	appsClient, err := c.appsClient()
-	if err != nil {
-		return nil, err
-	}
-	resp, err := appsClient.ListCustomHostNameAnalysis(ctx, c.cfg.SandboxRG, app,
-		&armappcontainers.ContainerAppsClientListCustomHostNameAnalysisOptions{CustomHostname: to.Ptr(domain)})
+	url := fmt.Sprintf("https://management.azure.com/subscriptions/%s/resourceGroups/%s/providers/Microsoft.App/containerApps/%s/listCustomHostNameAnalysis?api-version=%s&customHostname=%s",
+		c.cfg.SubscriptionID, c.cfg.SandboxRG, app, hostnameAnalysisAPIVersion, url.QueryEscape(domain))
+	status, raw, err := c.armDo(ctx, http.MethodPost, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("hostname analysis for %q failed: %w", domain, err)
 	}
-	return resp.Properties, nil
+	if status < 200 || status >= 300 {
+		return nil, armError(status, raw, fmt.Sprintf("hostname analysis for %q", domain))
+	}
+	var result armappcontainers.CustomHostnameAnalysisResult
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return nil, fmt.Errorf("hostname analysis for %q returned an unreadable response: %w", domain, err)
+	}
+	return result.Properties, nil
+}
+
+// analysisDetail renders what Azure's hostname analysis actually saw —
+// the verification test result, Azure's failure reason, and the records
+// visible to it — so a "not verified" error says why instead of just
+// repeating the records to create.
+func analysisDetail(props *armappcontainers.CustomHostnameAnalysisResultProperties) string {
+	if props == nil {
+		return ""
+	}
+	var parts []string
+	if props.CustomDomainVerificationTest != nil {
+		parts = append(parts, fmt.Sprintf("Azure verification test: %s", string(*props.CustomDomainVerificationTest)))
+	}
+	if props.CustomDomainVerificationFailureInfo != nil && props.CustomDomainVerificationFailureInfo.Error != nil {
+		e := props.CustomDomainVerificationFailureInfo.Error
+		if strVal(e.Message) != "" {
+			parts = append(parts, fmt.Sprintf("Azure failure detail: %s (%s)", strVal(e.Message), strVal(e.Code)))
+		} else if strVal(e.Code) != "" {
+			parts = append(parts, fmt.Sprintf("Azure failure detail: %s", strVal(e.Code)))
+		}
+	}
+	if len(props.CNameRecords) > 0 {
+		parts = append(parts, fmt.Sprintf("CNAME records Azure sees: %s", strings.Join(strSlice(props.CNameRecords), ", ")))
+	}
+	if len(props.TxtRecords) > 0 {
+		parts = append(parts, fmt.Sprintf("TXT records Azure sees: %s", strings.Join(strSlice(props.TxtRecords), ", ")))
+	}
+	if len(props.ARecords) > 0 {
+		parts = append(parts, fmt.Sprintf("A records Azure sees: %s", strings.Join(strSlice(props.ARecords), ", ")))
+	}
+	return strings.Join(parts, "\n")
 }
 
 func strSlice(in []*string) []string {
@@ -718,7 +778,11 @@ func bindCustomDomain(ctx context.Context, req *mcp.CallToolRequest, in BindCust
 			for _, r := range records {
 				lines = append(lines, fmt.Sprintf("%s %s -> %s", r.Type, r.Host, r.Value))
 			}
-			return nil, out, fmt.Errorf("DNS for %q is not verified yet: Azure cannot see the records it needs. Create these DNS records and wait for propagation, then call bind_custom_domain again:\n%s", domain, strings.Join(lines, "\n"))
+			msg := fmt.Sprintf("DNS for %q is not verified yet: Azure cannot see the records it needs. Create these DNS records and wait for propagation, then call bind_custom_domain again:\n%s", domain, strings.Join(lines, "\n"))
+			if detail := analysisDetail(props); detail != "" {
+				msg += "\n" + detail
+			}
+			return nil, out, fmt.Errorf("%s", msg)
 		}
 	} else {
 		out.DNSVerified = true

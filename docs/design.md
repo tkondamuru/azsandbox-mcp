@@ -99,6 +99,10 @@ SDK limits (armappcontainers v1.1.0, ARM api-version 2022-03-01):
   api-version, `bind_custom_domain` leaves the hostname bound with
   TLS disabled and returns the exact `az containerapp hostname bind`
   fallback instead of failing silently.
+- The hostname analysis (`ListCustomHostNameAnalysis`) is also a
+  direct ARM call at api-version `2024-03-01`, not the SDK: the
+  SDK's 2022-03-01 analysis disagreed with the portal on Dec 10,
+  2026 (see item 6b under "Still to verify").
 - Permissions: the MCP identity has Contributor on the sandbox RG
   only (setup.ps1). Reading the app and PATCHing its ingress works
   there, but the environment and its managed certificates live in the
@@ -157,6 +161,14 @@ env credentials locally).
       the managed-certificate PUT (api-version 2024-03-01) is
       rejected, note Azure's error — the next version to try is
       2025-07-01, and the CLI fallback is in the error message.
+      **Dec 10, 2026 (pata.kondulabs.app): the SDK's 2022-03-01
+      hostname analysis kept reporting "not verified" ~45 min after
+      the records were created, while the Azure portal's validation
+      passed instantly for the same records and public resolvers
+      confirmed them — so the analysis now goes direct over ARM at
+      api-version 2024-03-01 (see the fix in tools_domains.go), and
+      a failed check surfaces Azure's failure detail. Needs a
+      redeploy, then a live bind retest.**
    c. `get_domain_status` → `certificate_pending` while DigiCert
       issues, then `secured`; `https://<domain>` serves the app.
    d. If any environment/managed-certificate call comes back 403,
