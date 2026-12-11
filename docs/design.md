@@ -103,6 +103,15 @@ SDK limits (armappcontainers v1.1.0, ARM api-version 2022-03-01):
   direct ARM call at api-version `2024-03-01`, not the SDK: the
   SDK's 2022-03-01 analysis disagreed with the portal on Dec 10,
   2026 (see item 6b under "Still to verify").
+- Container App writes are direct ARM at `2024-03-01` too, not the
+  SDK's `BeginUpdate` (2022-03-01): Azure rejects writes at that
+  version for apps carrying workload-profile configuration
+  (`WorkloadProfilePropertyNotSupportedInApiVersion`) — which is
+  what `swap_image` hit on Dec 11, 2026 for pata-website
+  (rich-v1). `rolloutImage` PATCHes only the template and
+  `ensureRevisionTraffic` PATCHes only the traffic weights, both
+  via `armDo` at `containerAppsAPIVersion`; reads (GET) still go
+  through the SDK and work fine at 2022-03-01.
 - Permissions: the MCP identity has Contributor on the sandbox RG
   only (setup.ps1). Reading the app and PATCHing its ingress works
   there, but the environment and its managed certificates live in the

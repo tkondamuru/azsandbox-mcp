@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"sort"
 	"strconv"
@@ -491,10 +493,6 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 // request, so a client disconnect or timeout cannot cancel the restore and
 // leave the app half-swapped.
 func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.ContainerApp, app, image, suffixTag, oldRevision string) (newRevision, newRevURL string, err error) {
-	appsClient, err := c.appsClient()
-	if err != nil {
-		return "", "", err
-	}
 	revisionsClient, err := c.revisionsClient()
 	if err != nil {
 		return "", "", err
@@ -511,9 +509,6 @@ func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.C
 	template := *live.Properties.Template
 	template.Containers[0].Image = to.Ptr(image)
 	template.RevisionSuffix = to.Ptr(revisionSuffix(suffixTag))
-	envelope := armappcontainers.ContainerApp{
-		Properties: &armappcontainers.ContainerAppProperties{Template: &template},
-	}
 
 	restore := func() {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
@@ -524,27 +519,21 @@ func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.C
 		}
 	}
 
-	updateCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	poller, err := appsClient.BeginUpdate(updateCtx, c.cfg.SandboxRG, app, envelope, nil)
-	if err != nil {
+	// Direct ARM PATCH at containerAppsAPIVersion (2024-03-01), NOT the
+	// SDK's BeginUpdate: the SDK pins 2022-03-01, and Azure rejects
+	// writes at that version for apps carrying workload-profile
+	// configuration (WorkloadProfilePropertyNotSupportedInApiVersion).
+	// That is what pata-website hit on Dec 11, 2026 swapping to
+	// rich-v1. Fields the PATCH does not mention are preserved, so the
+	// app's workload profile, ingress, registries, secrets and custom
+	// domains stay exactly as they are.
+	if err := c.patchAppTemplate(ctx, app, &template); err != nil {
 		return "", "", fmt.Errorf("could not start image swap for app %q: %w", app, err)
 	}
-	if _, err := poller.PollUntilDone(updateCtx, nil); err != nil {
+	newRevision, err = waitAppRevision(ctx, c, app, oldRevision, 5*time.Minute)
+	if err != nil {
 		restore()
 		return "", "", fmt.Errorf("image swap for app %q did not complete (old revision %q was kept/reactivated): %w", app, oldRevision, err)
-	}
-	// PATCH returns no body, so re-read the app for the new revision name.
-	readCtx := context.WithoutCancel(ctx)
-	updatedResp, err := appsClient.Get(readCtx, c.cfg.SandboxRG, app, nil)
-	if err != nil {
-		return "", "", fmt.Errorf("image swap for app %q completed but the app could not be re-read to find the new revision: %w", app, err)
-	}
-	if updatedResp.Properties != nil {
-		newRevision = strVal(updatedResp.Properties.LatestRevisionName)
-	}
-	if newRevision == "" || newRevision == oldRevision {
-		return "", "", fmt.Errorf("image swap for app %q completed but no new revision appeared (latest is still %q); check get_app_images before retrying", app, oldRevision)
 	}
 
 	// Wait until the new revision reports healthy, then make sure it is the
@@ -560,12 +549,84 @@ func (c *azureClients) rolloutImage(ctx context.Context, live armappcontainers.C
 		return "", "", fmt.Errorf("new revision %q is healthy but traffic could not be shifted to it (%v); old revision %q was reactivated", newRevision, err, oldRevision)
 	}
 
+	readCtx := context.WithoutCancel(ctx)
 	if rev, err := revisionsClient.GetRevision(readCtx, c.cfg.SandboxRG, app, newRevision, nil); err == nil && rev.Properties != nil {
 		if fqdn := strVal(rev.Properties.Fqdn); fqdn != "" {
 			newRevURL = "https://" + fqdn
 		}
 	}
 	return newRevision, newRevURL, nil
+}
+
+// templatePatchBody builds the direct-ARM PATCH body for a template
+// update: only the template, nothing else. The template is marshalled
+// from the SDK type, which has no workload-profile field, so the PATCH
+// cannot send one — and at 2024-03-01 fields it does not mention are
+// preserved on the app.
+func templatePatchBody(template *armappcontainers.Template) (map[string]any, error) {
+	tmplJSON, err := json.Marshal(template)
+	if err != nil {
+		return nil, fmt.Errorf("could not encode the app template: %w", err)
+	}
+	return map[string]any{
+		"properties": map[string]any{
+			"template": json.RawMessage(tmplJSON),
+		},
+	}, nil
+}
+
+// patchAppTemplate PATCHes an app's template via direct ARM at
+// containerAppsAPIVersion. See rolloutImage for why the SDK's
+// BeginUpdate (2022-03-01) must not be used for this write.
+func (c *azureClients) patchAppTemplate(ctx context.Context, app string, template *armappcontainers.Template) error {
+	body, err := templatePatchBody(template)
+	if err != nil {
+		return err
+	}
+	status, raw, err := c.armDo(ctx, http.MethodPatch, c.armAppURL(app), body)
+	if err != nil {
+		return fmt.Errorf("could not patch app %q: %w", app, err)
+	}
+	if status != http.StatusOK && status != http.StatusAccepted && status != http.StatusCreated {
+		return armError(status, raw, fmt.Sprintf("updating app %q", app))
+	}
+	return nil
+}
+
+// waitAppRevision polls the app until a new revision appears
+// (latestRevisionName changes from oldRevision) with provisioning
+// Succeeded, or the timeout expires. A GET works at the SDK's
+// 2022-03-01 — only writes are rejected at that version.
+func waitAppRevision(ctx context.Context, clients *azureClients, app, oldRevision string, timeout time.Duration) (string, error) {
+	appsClient, err := clients.appsClient()
+	if err != nil {
+		return "", err
+	}
+	deadline := time.Now().Add(timeout)
+	var last string
+	for time.Now().Before(deadline) {
+		resp, err := appsClient.Get(ctx, clients.cfg.SandboxRG, app, nil)
+		if err == nil && resp.Properties != nil {
+			state := ""
+			if resp.Properties.ProvisioningState != nil {
+				state = string(*resp.Properties.ProvisioningState)
+			}
+			latest := strVal(resp.Properties.LatestRevisionName)
+			last = latest + " (" + state + ")"
+			if strings.EqualFold(state, "Failed") || strings.EqualFold(state, "Canceled") {
+				return "", fmt.Errorf("app %q update ended in state %s", app, state)
+			}
+			if strings.EqualFold(state, "Succeeded") && latest != "" && latest != oldRevision {
+				return latest, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return "", fmt.Errorf("no new revision appeared for app %q within %s (latest %q); check get_app_images before retrying", app, timeout, last)
 }
 
 func currentAppImage(app *armappcontainers.ContainerApp) string {
@@ -665,23 +726,51 @@ func (c *azureClients) ensureRevisionTraffic(ctx context.Context, app, revision 
 	if !strings.EqualFold(mode, "Multiple") {
 		return nil // Single mode: activation is enough.
 	}
-	envelope := armappcontainers.ContainerApp{
-		Properties: &armappcontainers.ContainerAppProperties{
-			Configuration: &armappcontainers.Configuration{
-				Ingress: &armappcontainers.Ingress{
-					Traffic: []*armappcontainers.TrafficWeight{
-						{RevisionName: to.Ptr(revision), Weight: to.Ptr[int32](100)},
+	// Direct ARM PATCH, not the SDK's BeginUpdate (2022-03-01): the
+	// same workload-profile rejection as rolloutImage — a write at
+	// that version is refused for apps created at 2024-03-01.
+	body := trafficPatchBody(revision)
+	status, raw, err := c.armDo(ctx, http.MethodPatch, c.armAppURL(app), body)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK && status != http.StatusAccepted && status != http.StatusCreated {
+		return armError(status, raw, fmt.Sprintf("shifting traffic for app %q", app))
+	}
+	// Poll until the ingress traffic shows this revision at 100%.
+	deadline := time.Now().Add(2 * time.Minute)
+	for time.Now().Before(deadline) {
+		resp, err := appsClient.Get(ctx, c.cfg.SandboxRG, app, nil)
+		if err == nil && resp.Properties != nil && resp.Properties.Configuration != nil &&
+			resp.Properties.Configuration.Ingress != nil {
+			for _, t := range resp.Properties.Configuration.Ingress.Traffic {
+				if t != nil && t.RevisionName != nil && strings.EqualFold(*t.RevisionName, revision) &&
+					t.Weight != nil && *t.Weight == 100 {
+					return nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return fmt.Errorf("traffic for app %q did not shift to revision %q within 2m", app, revision)
+}
+
+// trafficPatchBody builds the direct-ARM PATCH body that gives one
+// revision 100% of ingress traffic.
+func trafficPatchBody(revision string) map[string]any {
+	return map[string]any{
+		"properties": map[string]any{
+			"configuration": map[string]any{
+				"ingress": map[string]any{
+					"traffic": []any{
+						map[string]any{"revisionName": revision, "weight": 100},
 					},
 				},
 			},
 		},
 	}
-	poller, err := appsClient.BeginUpdate(ctx, c.cfg.SandboxRG, app, envelope, nil)
-	if err != nil {
-		return err
-	}
-	updateCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	_, err = poller.PollUntilDone(updateCtx, nil)
-	return err
 }
