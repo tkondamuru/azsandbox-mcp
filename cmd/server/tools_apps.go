@@ -332,30 +332,28 @@ func summarizeRevision(r *armappcontainers.Revision) RevisionImage {
 
 // --- swap_image ------------------------------------------------------------
 // Swap = new revision running a new image, digest-pinned, old revision kept.
-// Rollback = reactivate a previous revision (same tool, rollback_to_revision).
-// This is the "slot swap": in Multiple revisions mode the new revision is
-// also given 100% of the traffic; in Single mode activation alone is enough.
+// Rollback is not a special case: it is a swap to the previous image's tag
+// (get_app_images shows the tags). This is the "slot swap": in Multiple
+// revisions mode the new revision is also given 100% of the traffic; in
+// Single mode activation alone is enough.
 
 type SwapImageIn struct {
-	App                string `json:"app" jsonschema:"Container App name in the sandbox resource group"`
-	Image              string `json:"image,omitempty" jsonschema:"New image as repo:tag or repo@sha256:<digest>. Required unless rollback_to_revision is given."`
-	RollbackToRevision string `json:"rollback_to_revision,omitempty" jsonschema:"Optional: name of a previous revision to reactivate instead of deploying a new image."`
+	App   string `json:"app" jsonschema:"Container App name in the sandbox resource group"`
+	Image string `json:"image" jsonschema:"New image as repo:tag or repo@sha256:<digest>. To roll back, swap to the previous image's tag (see get_app_images)."`
 }
 
 type SwapImageOut struct {
-	App            string `json:"app"`
-	URL            string `json:"url"`
-	OldImage       string `json:"old_image"`
-	OldTag         string `json:"old_tag,omitempty"`
-	OldDigest      string `json:"old_digest,omitempty"`
-	OldRevision    string `json:"old_revision"`
-	NewImage       string `json:"new_image"`
-	NewTag         string `json:"new_tag,omitempty"`
-	NewDigest      string `json:"new_digest"`
-	NewRevision    string `json:"new_revision"`
-	NewRevisionURL string `json:"new_revision_url"`
-	RolledBack     bool   `json:"rolled_back"`
-	Status         string `json:"status"`
+	App         string `json:"app"`
+	URL         string `json:"url"`
+	OldImage    string `json:"old_image"`
+	OldTag      string `json:"old_tag,omitempty"`
+	OldDigest   string `json:"old_digest,omitempty"`
+	OldRevision string `json:"old_revision"`
+	NewImage    string `json:"new_image"`
+	NewTag      string `json:"new_tag,omitempty"`
+	NewDigest   string `json:"new_digest"`
+	NewRevision string `json:"new_revision"`
+	Status      string `json:"status"`
 }
 
 func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*mcp.CallToolResult, SwapImageOut, error) {
@@ -370,11 +368,6 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 	if err != nil {
 		return nil, SwapImageOut{}, err
 	}
-	revisionsClient, err := clients.revisionsClient()
-	if err != nil {
-		return nil, SwapImageOut{}, err
-	}
-
 	appResp, err := appsClient.Get(ctx, clients.cfg.SandboxRG, in.App, nil)
 	if err != nil {
 		return nil, SwapImageOut{}, fmt.Errorf("could not get app %q in %s: %w", in.App, clients.cfg.SandboxRG, err)
@@ -395,62 +388,9 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 		appResp.Properties.Configuration.ActiveRevisionsMode != nil &&
 		strings.EqualFold(string(*appResp.Properties.Configuration.ActiveRevisionsMode), "Multiple")
 
-	// --- rollback path -------------------------------------------------------
-	if in.RollbackToRevision != "" {
-		if in.Image != "" {
-			return nil, SwapImageOut{}, fmt.Errorf("give either image or rollback_to_revision, not both")
-		}
-		revResp, err := revisionsClient.GetRevision(ctx, clients.cfg.SandboxRG, in.App, in.RollbackToRevision, nil)
-		if err != nil {
-			return nil, SwapImageOut{}, fmt.Errorf("revision %q not found for app %q: %w", in.RollbackToRevision, in.App, err)
-		}
-		rollbackImage := ""
-		if revResp.Properties != nil && revResp.Properties.Template != nil && len(revResp.Properties.Template.Containers) > 0 && revResp.Properties.Template.Containers[0] != nil {
-			rollbackImage = strVal(revResp.Properties.Template.Containers[0].Image)
-		}
-		rollbackRef := parseStoredImage(rollbackImage)
-		out := SwapImageOut{
-			App: in.App, URL: url,
-			OldImage: oldImage, OldTag: oldRef.Tag, OldDigest: oldRef.Digest, OldRevision: oldRevision,
-			NewImage: rollbackImage, NewTag: rollbackRef.Tag, NewDigest: rollbackRef.Digest,
-			RolledBack: true,
-		}
-
-		if multipleMode {
-			// Multiple mode: reactivate the old revision and give it 100% traffic.
-			if _, err := revisionsClient.ActivateRevision(ctx, clients.cfg.SandboxRG, in.App, in.RollbackToRevision, nil); err != nil {
-				return nil, SwapImageOut{}, fmt.Errorf("could not activate revision %q: %w", in.RollbackToRevision, err)
-			}
-			if err := clients.shiftRevisionTraffic(ctx, in.App, in.RollbackToRevision); err != nil {
-				return nil, SwapImageOut{}, fmt.Errorf("revision %q activated but traffic could not be shifted to it (old revision may still serve traffic): %w", in.RollbackToRevision, err)
-			}
-			out.NewRevision = in.RollbackToRevision
-			out.Status = "rolled back: previous revision reactivated and traffic shifted to it; confirm with get_app_images"
-			return nil, out, nil
-		}
-
-		// Single mode: traffic always follows the latest revision, so
-		// reactivating an old one does not route traffic to it. Roll back by
-		// rolling the old revision's image out as a NEW revision instead.
-		if rollbackImage == "" {
-			return nil, SwapImageOut{}, fmt.Errorf("revision %q has no container image to roll back to", in.RollbackToRevision)
-		}
-		suffixTag := rollbackRef.Tag
-		if suffixTag == "" {
-			suffixTag = "rollback"
-		}
-		newRevision, err := clients.startRollout(ctx, appResp.ContainerApp, in.App, rollbackImage, suffixTag, false)
-		if err != nil {
-			return nil, SwapImageOut{}, err
-		}
-		out.NewRevision = newRevision
-		out.Status = "rollback started: the image of revision " + in.RollbackToRevision + " is rolling out as new revision " + newRevision + " (single revision mode); confirm health with get_app_images"
-		return nil, out, nil
-	}
-
 	// --- deploy path: resolve to a digest first, always. --------------------
 	if strings.TrimSpace(in.Image) == "" {
-		return nil, SwapImageOut{}, fmt.Errorf("image is required unless rollback_to_revision is given")
+		return nil, SwapImageOut{}, fmt.Errorf("image is required: repo:tag (to roll back, use the previous image's tag from get_app_images)")
 	}
 	ref, err := parseImageRef(in.Image, clients.cfg.acrLoginServer())
 	if err != nil {
@@ -484,7 +424,7 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 		App: in.App, URL: url,
 		OldImage: oldImage, OldTag: oldRef.Tag, OldDigest: oldRef.Digest, OldRevision: oldRevision,
 		NewImage: newImage, NewTag: ref.Tag, NewDigest: ref.Digest, NewRevision: newRevision,
-		Status: "rollout started: new revision " + newRevision + " is provisioning; confirm it is healthy and serving with get_app_images, and roll back with rollback_to_revision if it is not. Old revision kept for rollback",
+		Status: "rollout started: new revision " + newRevision + " is provisioning; confirm it is healthy and serving with get_app_images. To roll back, swap_image to the previous tag (" + oldRef.Tag + "). Old revision kept.",
 	}, nil
 }
 
@@ -497,7 +437,8 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 // poll with get_job, and swap_image returns the new revision name to
 // poll with get_app_images. The caller checks status between steps and
 // only swaps on success; if the new revision turns out unhealthy, the
-// caller rolls back explicitly with rollback_to_revision. No step blocks
+// caller rolls back explicitly by swapping to the previous tag. No step
+// blocks
 // on a hard-coded wait, so no client timeout can strand or undo a swap:
 // the previous blocking design waited on Azure's app provisioning state,
 // which lags the revision itself, timed out, and its restore path
@@ -611,50 +552,6 @@ func revisionSuffix(tag string) string {
 		s = "rev"
 	}
 	return s + "-" + strconv.FormatInt(time.Now().Unix(), 36)
-}
-
-// waitRevisionHealthy polls a revision until it is Succeeded and Healthy
-// (or None: provisioned, scaled to zero), or the timeout expires.
-func waitRevisionHealthy(ctx context.Context, clients *azureClients, app, revision string, timeout time.Duration) (bool, error) {
-	revisionsClient, err := clients.revisionsClient()
-	if err != nil {
-		return false, err
-	}
-	deadline := time.Now().Add(timeout)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		resp, err := revisionsClient.GetRevision(ctx, clients.cfg.SandboxRG, app, revision, nil)
-		if err != nil {
-			lastErr = err
-		} else if resp.Properties != nil {
-			state := ""
-			if resp.Properties.ProvisioningState != nil {
-				state = string(*resp.Properties.ProvisioningState)
-			}
-			health := ""
-			if resp.Properties.HealthState != nil {
-				health = string(*resp.Properties.HealthState)
-			}
-			// "None" is what an idle / scaled-to-zero revision reports: it
-			// provisioned fine but has no replica to probe. With
-			// min_replicas 0 (the sandbox default) that is the normal
-			// healthy state, so it counts as healthy here. "Unhealthy"
-			// keeps waiting until the timeout.
-			if state == "Succeeded" && (health == "Healthy" || health == "None" || health == "") {
-				return true, nil
-			}
-			if state == "Failed" || state == "Canceled" {
-				return false, fmt.Errorf("revision provisioning state is %s (health %s): %s", state, health, strVal(resp.Properties.ProvisioningError))
-			}
-			lastErr = fmt.Errorf("provisioning state %s, health %s", state, health)
-		}
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-time.After(10 * time.Second):
-		}
-	}
-	return false, fmt.Errorf("timed out after %s waiting for revision to become healthy: %v", timeout, lastErr)
 }
 
 // shiftRevisionTraffic points 100% of ingress traffic at the given

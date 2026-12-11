@@ -44,12 +44,15 @@ Implemented in code (uncommitted working tree, Dec 9, 2026); `go vet` + `go buil
 pass and the server was smoke-tested locally. Live Azure verification still
 needs TJ's deployed env — see "Still to verify" below.
 
-Job pattern for long-running operations:
-`build_image_from_repo` returns a `job_id` immediately → `wait_job(job_id, 45s)`
-→ `get_job`, backed by the ACR run resource in Azure (not in-memory state),
-so a job survives the server scaling to zero. `swap_image` blocks until the
-new revision is healthy (max 5 min) because a swap must be verified before
-the agent moves on; on failure it reactivates the old revision.
+Detached-steps pattern for every long-running operation (TJ's design,
+Dec 11, 2026): a write tool makes one Azure call and returns an indicator
+immediately; a read tool reports status; the caller polls. No tool blocks
+on a hard-coded wait, and the server never undoes an operation on its own.
+`build_image_from_repo` → `job_id` → poll `get_job` (backed by the ACR run
+resource in Azure, not in-memory state, so it survives scale-to-zero).
+`swap_image` / `create_app` → revision name → poll `get_app_images`.
+`tag_image` / `import_public_image` → target `repo:tag` → poll `get_image`.
+Rollback is not a special case: it is a swap to the previous image's tag.
 
 ### Tools added
 
@@ -58,13 +61,13 @@ the agent moves on; on failure it reactivates the old revision.
 | `list_apps` | — | All Container Apps in the sandbox RG only: name, URL, provisioning state, current image, latest revision, replicas, CPU/memory, min/max replicas |
 | `get_app` | `app` | One app's status, URL, current revision/image, ingress, replicas, scale, env var **names only** (never values) |
 | `get_app_images` | `app` | Current image (tag + digest) + previous images from revision history, newest first, with revision name, active/traffic weight, health, created time |
-| `swap_image` | `app`, `image` (repo:tag or repo@sha256:…) **or** `rollback_to_revision` | Resolves tag → digest via ACR, PATCHes the live template with the digest-pinned image + new revision suffix, shifts 100% traffic in Multiple-revisions mode, and returns immediately with the new revision name as the indicator. No health wait, no automatic rollback: the caller polls `get_app_images` and rolls back explicitly if the new revision is unhealthy. Old revision is kept. |
-| `create_app` | `app`, `image` (repo:tag or repo@sha256:…), `transport` (`http` default / `tcp`), `target_port` (default 8080 for http; required for tcp), `exposed_port` (tcp; default = target_port), `external_ingress` (http; default true; tcp always internal), `cpu_cores` (0.25 default … 1.0; memory = 2× CPU), `min_replicas` (default 0), `max_replicas` (default 1, max 3), `env_vars`, `secrets` | Creates a new Container App in the sandbox RG from an image in ACR, joined to the shared environment, running with the **pull-only** apps identity (`AZURE_APPS_IDENTITY_ID`). Created with a direct ARM PUT (api-version 2024-03-01) because the SDK in go.mod predates TCP ingress. Tagged `createdBy=azsandbox-mcp`. Public http apps force HTTPS; internal http apps allow plain HTTP so `http://<app>` works between apps. Refuses if the app exists. Blocks until the first revision is healthy (health `None` = idle scale-to-zero counts as healthy). |
-| `import_public_image` | `source` (e.g. `redis:7.4`), `target_repository?`, `target_tag?` | Copies a public image from docker.io / mcr.microsoft.com / ghcr.io / quay.io into this ACR under an explicit version tag (`:latest` refused, existing tags never overwritten). |
-| `tag_image` | `repository`, `source_tag` or `source_digest`, `new_tag` | Server-side retag in ACR (ARM ImportImage, no Docker). Returns repo, tag, digest, created time |
+| `swap_image` | `app`, `image` (repo:tag or repo@sha256:…) | Resolves tag → digest via ACR, PATCHes the live template with the digest-pinned image + new revision suffix, shifts 100% traffic in Multiple-revisions mode, and returns immediately with the new revision name as the indicator. No health wait, no automatic rollback: the caller polls `get_app_images`; rollback is a swap to the previous tag. Old revision is kept. |
+| `create_app` | `app`, `image` (repo:tag or repo@sha256:…), `transport` (`http` default / `tcp`), `target_port` (default 8080 for http; required for tcp), `exposed_port` (tcp; default = target_port), `external_ingress` (http; default true; tcp always internal), `cpu_cores` (0.25 default … 1.0; memory = 2× CPU), `min_replicas` (default 0), `max_replicas` (default 1, max 3), `env_vars`, `secrets` | Creates a new Container App in the sandbox RG from an image in ACR, joined to the shared environment, running with the **pull-only** apps identity (`AZURE_APPS_IDENTITY_ID`). Created with a direct ARM PUT (api-version 2024-03-01) because the SDK in go.mod predates TCP ingress. Tagged `createdBy=azsandbox-mcp`. Public http apps force HTTPS; internal http apps allow plain HTTP so `http://<app>` works between apps. Refuses if the app exists. Returns immediately with the app + first revision names (suffix generated by the server); the caller polls `get_app_images` until the revision is healthy. |
+| `import_public_image` | `source` (e.g. `redis:7.4`), `target_repository?`, `target_tag?` | Starts copying a public image from docker.io / mcr.microsoft.com / ghcr.io / quay.io into this ACR under an explicit version tag (`:latest` refused, existing tags never overwritten). Returns the target `repo:tag` immediately; poll `get_image` until it exists. |
+| `tag_image` | `repository`, `source_tag` or `source_digest`, `new_tag` | Starts a server-side retag in ACR (ARM ImportImage, no Docker). Returns the target `repo:tag` immediately; poll `get_image` until it exists. |
+| `get_image` | `repository`, `tag` | Read-only: whether `repo:tag` exists in ACR yet, and the digest it points at. Poll target after `tag_image` / `import_public_image`. |
 | `build_image_from_repo` | `repo_url` (public GitHub), `ref` (default `main`), `dockerfile` (default `Dockerfile`), `context` (must be `.`), `repository`, `tag` (**required**) | Schedules an ACR Task build via the Azure SDK (direct ARM `scheduleRun` call, so the run ID is returned synchronously). Returns `job_id` + image immediately; digest appears in `get_job` once the build succeeds |
 | `get_job` | `job_id` | ACR run status, terminal or not, output images (tag + digest), created/finished times |
-| `wait_job` | `job_id`, `timeout_seconds` (5–300, default 45) | Polls the ACR run until terminal or timeout; returns the job status + `timed_out` |
 | `get_logs` | `app`, `revision?`, `tail` (default 50), `since_minutes` (default 60) | Console lines from `ContainerAppConsoleLogs_CL` in Log Analytics, chronological order. Needs `AZURE_LOG_ANALYTICS_WORKSPACE_ID` |
 
 ### Tag rule (TJ, Dec 9, 2026 — hard rule)
@@ -126,7 +129,7 @@ SDK limits (armappcontainers v1.1.0, ARM api-version 2022-03-01):
 Approval required (Foundry playground) on: `swap_image`, `create_app`,
 `tag_image`, `build_image_from_repo`, `bind_custom_domain` (all mutating).
 Read-only: `list_apps`, `get_app`, `get_app_images`, `get_job`,
-`wait_job`, `get_logs`, `get_domain_verification_id`,
+`get_image`, `get_logs`, `get_domain_verification_id`,
 `get_domain_status`.
 
 ### Config (env vars, no hardcoded subscription/RG/registry)
@@ -227,8 +230,8 @@ env credentials locally).
   returns a job_id to poll with `get_job`, and `swap_image` returns the
   new revision name to poll with `get_app_images`. The caller checks
   status between steps and only swaps on build success; if the new
-  revision is unhealthy, the caller rolls back explicitly with
-  `rollback_to_revision`. No step blocks on a hard-coded wait, and the
+  revision is unhealthy, the caller rolls back explicitly by swapping
+  to the previous tag. No step blocks on a hard-coded wait, and the
   server never undoes a swap on its own. The blocking design it replaced
   waited on Azure's app provisioning state, which lags the revision
   itself (the revision serves while the app still reports Updating);
@@ -238,10 +241,11 @@ env credentials locally).
   restore-only-on-positive-failure fix (d2290db) came first; the split
   removes the waits entirely. Shorter revision suffix
   (tag ≤16 chars + base-36 time); the revision name is
-  `<app>--<suffix>`, known without polling. In Single revision mode a
-  rollback redeploys the old revision's image as a new revision. Note:
-  ActivateRevision DOES make an old revision serve again, so do not
-  assume reactivation is traffic-neutral.
+  `<app>--<suffix>`, known without polling. (The original design also
+  had a `rollback_to_revision` mode that reactivated a previous
+  revision; removed Dec 11, 2026 — rollback is a swap to the old tag.
+  Note from that era: ActivateRevision DOES make an old revision serve
+  again, so reactivation was never traffic-neutral.)
 - **bind_custom_domain** adds the hostname (TLS disabled) before requesting
   the managed certificate, matching `az containerapp hostname bind`.
 
@@ -313,3 +317,25 @@ binding/certificate, so it cannot return early on the app's previous state.
 With the hostname analysis (also direct REST at 2024-03-01), the whole
 domain flow — verify, bind, managed certificate, status — now bypasses the
 old SDK.
+
+## Lean detached round (Dec 11, 2026)
+TJ approved extending the detached-steps design to every tool, so the
+whole server follows one contract: a write makes one Azure call and
+returns an indicator immediately; a read reports status; the caller
+polls. Changes:
+- `create_app` no longer waits for provisioning/health (~8 min block
+  removed, with `waitAppProvisioned` and `waitRevisionHealthy`). It sets
+  the template revision suffix itself, so the first revision name is
+  known in the response; the caller polls `get_app_images`. The
+  expected FQDN is computed from the environment's default domain and
+  confirmed via `get_app`.
+- `tag_image` / `import_public_image` start the ACR import and return
+  the target `repo:tag` instead of polling the import to completion.
+- New read-only `get_image` (repository + tag → exists + digest) is
+  their poll target.
+- `wait_job` removed: poll `get_job`. `rollback_to_revision` removed
+  from `swap_image`: rollback is a swap to the previous tag (old tags
+  stay in ACR, so the tag is always there to swap to).
+- Net: still 16 tools, ~160 fewer lines, and no wait/timeout/restore
+  logic left in the server. The one remaining opt-in wait is
+  `wait_seconds` on the domain tools (default 0 = single read).

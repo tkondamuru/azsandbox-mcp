@@ -3,12 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"strings"
-	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm/runtime"
 	azruntime "github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
@@ -17,13 +18,16 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Images: tag_image, build_image_from_repo, get_job, wait_job
+// Images: tag_image, import_public_image, get_image, build_image_from_repo,
+// get_job
 //
-// Builds run as ACR Tasks in Azure (no local Docker, no `az` CLI). A build
-// is long-running, so build_image_from_repo returns a job_id immediately and
-// the caller polls it with get_job / wait_job. The job itself lives in
-// Azure (the ACR run), so it survives this server scaling to zero —
-// exactly the job pattern from docs/design.md.
+// Every write here is one detached step that returns an indicator
+// immediately; the caller polls a read tool for status. Builds run as ACR
+// Tasks in Azure (no local Docker, no `az` CLI) and return a job_id to poll
+// with get_job. Tag/import start an ACR import and return the target
+// repo:tag to poll with get_image. The work itself lives in Azure, so it
+// survives this server scaling to zero — the job pattern from
+// docs/design.md.
 // ---------------------------------------------------------------------------
 
 // --- tag_image ---------------------------------------------------------------
@@ -40,9 +44,9 @@ type TagImageIn struct {
 type TagImageOut struct {
 	Repository string `json:"repository"`
 	Tag        string `json:"tag"`
-	Digest     string `json:"digest"`
 	Source     string `json:"source"`
-	CreatedOn  string `json:"created_on"`
+	Status     string `json:"status"`
+	PollWith   string `json:"poll_with"`
 }
 
 func tagImage(ctx context.Context, req *mcp.CallToolRequest, in TagImageIn) (*mcp.CallToolResult, TagImageOut, error) {
@@ -81,7 +85,7 @@ func tagImage(ctx context.Context, req *mcp.CallToolRequest, in TagImageIn) (*mc
 	if err != nil {
 		return nil, TagImageOut{}, err
 	}
-	poller, err := registriesClient.BeginImportImage(ctx, clients.cfg.ACRResourceGrp, clients.cfg.ACRName,
+	if _, err := registriesClient.BeginImportImage(ctx, clients.cfg.ACRResourceGrp, clients.cfg.ACRName,
 		armcontainerregistry.ImportImageParameters{
 			// ResourceID = this registry: copy within our own ACR. Without it
 			// the import source defaults to Docker Hub.
@@ -91,40 +95,68 @@ func tagImage(ctx context.Context, req *mcp.CallToolRequest, in TagImageIn) (*mc
 			},
 			Mode:       to.Ptr(armcontainerregistry.ImportModeForce),
 			TargetTags: []*string{to.Ptr(in.Repository + ":" + in.NewTag)},
-		}, nil)
-	if err != nil {
+		}, nil); err != nil {
 		return nil, TagImageOut{}, fmt.Errorf("could not start import of %s to %s:%s: %w", source, in.Repository, in.NewTag, err)
 	}
-	importCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	if _, err := poller.PollUntilDone(importCtx, nil); err != nil {
-		return nil, TagImageOut{}, fmt.Errorf("import of %s to %s:%s did not complete: %w", source, in.Repository, in.NewTag, err)
-	}
-	// Verify the new tag exists and report its digest (the tag is only
-	// useful if we can prove what it points at).
-	digest, createdOn, err := tagDigest(ctx, clients, in.Repository, in.NewTag)
-	if err != nil {
-		return nil, TagImageOut{}, err
-	}
 	return nil, TagImageOut{
-		Repository: in.Repository, Tag: in.NewTag, Digest: digest,
-		Source: source, CreatedOn: createdOn,
+		Repository: in.Repository, Tag: in.NewTag, Source: source,
+		Status:   "tagging started: poll get_image until " + in.Repository + ":" + in.NewTag + " exists, then it is ready to deploy",
+		PollWith: "get_image with repository " + in.Repository + " and tag " + in.NewTag,
 	}, nil
 }
 
-func tagDigest(ctx context.Context, clients *azureClients, repo, tag string) (digest, createdOn string, err error) {
+// --- get_image -----------------------------------------------------------------
+// Read-only status for one repo:tag in ACR: does it exist yet, and what
+// digest does it point at? This is the poll target after tag_image /
+// import_public_image, and the plain "is this image there" check anytime.
+
+type GetImageIn struct {
+	Repository string `json:"repository" jsonschema:"ACR repository name, e.g. myapp"`
+	Tag        string `json:"tag" jsonschema:"Tag to look up, e.g. v1.2.3"`
+}
+
+type GetImageOut struct {
+	Repository string `json:"repository"`
+	Tag        string `json:"tag"`
+	Exists     bool   `json:"exists"`
+	Digest     string `json:"digest,omitempty"`
+	CreatedOn  string `json:"created_on,omitempty"`
+	Status     string `json:"status"`
+}
+
+func getImage(ctx context.Context, req *mcp.CallToolRequest, in GetImageIn) (*mcp.CallToolResult, GetImageOut, error) {
+	if err := validateRepository(in.Repository); err != nil {
+		return nil, GetImageOut{}, err
+	}
+	if !tagRe.MatchString(in.Tag) {
+		return nil, GetImageOut{}, fmt.Errorf("invalid tag %q", in.Tag)
+	}
+	clients, err := getAzureClients(os.Getenv)
+	if err != nil {
+		return nil, GetImageOut{}, err
+	}
 	acr, err := clients.acrClient()
 	if err != nil {
-		return "", "", err
+		return nil, GetImageOut{}, err
 	}
-	resp, err := acr.GetTagProperties(ctx, repo, tag, nil)
+	out := GetImageOut{Repository: in.Repository, Tag: in.Tag}
+	resp, err := acr.GetTagProperties(ctx, in.Repository, in.Tag, nil)
 	if err != nil {
-		return "", "", fmt.Errorf("tag %s:%s was not found after tagging: %w", repo, tag, err)
+		var respErr *azcore.ResponseError
+		if errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound {
+			out.Status = "not in ACR yet: if a tag_image / import_public_image / build is in flight, poll again; otherwise the tag does not exist"
+			return nil, out, nil
+		}
+		return nil, GetImageOut{}, fmt.Errorf("could not look up %s:%s in ACR: %w", in.Repository, in.Tag, err)
 	}
 	if resp.Tag == nil || resp.Tag.Digest == nil {
-		return "", "", fmt.Errorf("ACR returned no digest for %s:%s", repo, tag)
+		return nil, GetImageOut{}, fmt.Errorf("ACR returned no digest for %s:%s", in.Repository, in.Tag)
 	}
-	return *resp.Tag.Digest, timeVal(resp.Tag.CreatedOn), nil
+	out.Exists = true
+	out.Digest = *resp.Tag.Digest
+	out.CreatedOn = timeVal(resp.Tag.CreatedOn)
+	out.Status = "in ACR, ready to deploy with create_app / swap_image as " + in.Repository + ":" + in.Tag
+	return nil, out, nil
 }
 
 // --- build_image_from_repo ---------------------------------------------------
@@ -210,7 +242,7 @@ func buildImageFromRepo(ctx context.Context, req *mcp.CallToolRequest, in BuildI
 	return nil, BuildImageOut{
 		Job:      job,
 		Image:    clients.cfg.acrLoginServer() + "/" + imageName,
-		PollWith: "get_job with job_id " + job.JobID + " (or wait_job to block up to 45s per call)",
+		PollWith: "get_job with job_id " + job.JobID,
 	}, nil
 }
 
@@ -255,7 +287,7 @@ func (c *azureClients) scheduleRun(ctx context.Context, req *armcontainerregistr
 	return &run, nil
 }
 
-// --- get_job / wait_job --------------------------------------------------------
+// --- get_job --------------------------------------------------------
 // A job is an ACR run. Its ID is the run name (a GUID); get_job also accepts
 // the full ARM resource ID or "runs/<id>".
 
@@ -281,17 +313,6 @@ type JobStatus struct {
 
 type GetJobIn struct {
 	JobID string `json:"job_id" jsonschema:"ACR run ID returned by build_image_from_repo (bare ID, runs/<id>, or full ARM resource ID)"`
-}
-
-type WaitJobIn struct {
-	JobID          string `json:"job_id" jsonschema:"ACR run ID returned by build_image_from_repo"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"How long to wait, 5-300 seconds. Default: 45."`
-}
-
-type WaitJobOut struct {
-	JobStatus
-	WaitedSeconds int  `json:"waited_seconds"`
-	TimedOut      bool `json:"timed_out"`
 }
 
 func jobFromRun(run *armcontainerregistry.Run, repo, tag string) JobStatus {
@@ -384,42 +405,6 @@ func getJob(ctx context.Context, req *mcp.CallToolRequest, in GetJobIn) (*mcp.Ca
 	return nil, job, nil
 }
 
-func waitJob(ctx context.Context, req *mcp.CallToolRequest, in WaitJobIn) (*mcp.CallToolResult, WaitJobOut, error) {
-	timeout := in.TimeoutSeconds
-	if timeout == 0 {
-		timeout = 45
-	}
-	if timeout < 5 || timeout > 300 {
-		return nil, WaitJobOut{}, fmt.Errorf("timeout_seconds must be between 5 and 300, got %d", timeout)
-	}
-	clients, err := getAzureClients(os.Getenv)
-	if err != nil {
-		return nil, WaitJobOut{}, err
-	}
-	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
-	var job JobStatus
-	waited := 0
-	for {
-		var err error
-		job, err = clients.fetchJob(ctx, in.JobID)
-		if err != nil {
-			return nil, WaitJobOut{}, err
-		}
-		if job.Terminal {
-			return nil, WaitJobOut{JobStatus: job, WaitedSeconds: waited, TimedOut: false}, nil
-		}
-		if time.Now().After(deadline) {
-			return nil, WaitJobOut{JobStatus: job, WaitedSeconds: waited, TimedOut: true}, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, WaitJobOut{}, ctx.Err()
-		case <-time.After(5 * time.Second):
-			waited += 5
-		}
-	}
-}
-
 // --- import_public_image ---------------------------------------------------------
 // Copies a public image (redis, postgres, ...) into this ACR so sandbox apps
 // pull it with the pull-only identity, under a pinned tag, with no Docker Hub
@@ -443,7 +428,8 @@ type ImportPublicImageIn struct {
 type ImportPublicImageOut struct {
 	Source   string `json:"source"`
 	Image    string `json:"image"`
-	Digest   string `json:"digest"`
+	Status   string `json:"status"`
+	PollWith string `json:"poll_with"`
 	NextStep string `json:"next_step"`
 }
 
@@ -523,7 +509,7 @@ func importPublicImage(ctx context.Context, req *mcp.CallToolRequest, in ImportP
 		return nil, ImportPublicImageOut{}, err
 	}
 	source := registry + "/" + path + ":" + tag
-	poller, err := registriesClient.BeginImportImage(ctx, clients.cfg.ACRResourceGrp, clients.cfg.ACRName,
+	if _, err := registriesClient.BeginImportImage(ctx, clients.cfg.ACRResourceGrp, clients.cfg.ACRName,
 		armcontainerregistry.ImportImageParameters{
 			Source: &armcontainerregistry.ImportSource{
 				RegistryURI: to.Ptr(registry),
@@ -532,24 +518,15 @@ func importPublicImage(ctx context.Context, req *mcp.CallToolRequest, in ImportP
 			// NoForce: never silently overwrite an existing tag in our ACR.
 			Mode:       to.Ptr(armcontainerregistry.ImportModeNoForce),
 			TargetTags: []*string{to.Ptr(target + ":" + targetTag)},
-		}, nil)
-	if err != nil {
+		}, nil); err != nil {
 		return nil, ImportPublicImageOut{}, fmt.Errorf("could not start import of %s: %w (if %s:%s already exists, pick another target_tag)", source, err, target, targetTag)
 	}
-	importCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	if _, err := poller.PollUntilDone(importCtx, nil); err != nil {
-		return nil, ImportPublicImageOut{}, fmt.Errorf("import of %s did not complete: %w (if %s:%s already exists, pick another target_tag)", source, err, target, targetTag)
-	}
-	digest, _, err := tagDigest(ctx, clients, target, targetTag)
-	if err != nil {
-		return nil, ImportPublicImageOut{}, err
-	}
 	return nil, ImportPublicImageOut{
-		Source: source,
-		Image:  target + ":" + targetTag,
-		Digest: digest,
-		NextStep: "create_app with image " + target + ":" + targetTag +
+		Source:   source,
+		Image:    target + ":" + targetTag,
+		Status:   "import started: poll get_image until " + target + ":" + targetTag + " exists, then it is ready to deploy",
+		PollWith: "get_image with repository " + target + " and tag " + targetTag,
+		NextStep: "once get_image shows it exists, create_app with image " + target + ":" + targetTag +
 			" (for Redis/databases: transport tcp, target_port e.g. 6379 or 5432, and secrets for passwords)",
 	}, nil
 }

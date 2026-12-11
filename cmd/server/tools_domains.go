@@ -1059,8 +1059,8 @@ func bindCustomDomain(ctx context.Context, req *mcp.CallToolRequest, in BindCust
 // takes minutes (DigiCert validation), so this is the tool to poll:
 // it reports not_bound, dns_pending, certificate_pending, secured,
 // failed, or bound_no_tls, and — unlike bind — it never mutates
-// anything. With wait_seconds it polls in-process up to that long,
-// the same pattern as wait_job; with 0 it does a single read.
+// anything. With wait_seconds it polls in-process up to that long;
+// with 0 (the default) it does a single read and returns immediately.
 
 type GetDomainStatusIn struct {
 	App         string `json:"app" jsonschema:"Container App name in the sandbox resource group"`

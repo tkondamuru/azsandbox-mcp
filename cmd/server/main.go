@@ -6,8 +6,8 @@
 //   - wait: sleeps N seconds, to test client timeouts and approval prompts
 //
 // Container tools (Azure SDK for Go, scoped to AZURE_SANDBOX_RESOURCE_GROUP):
-//   - list_apps, get_app, get_app_images, swap_image, create_app, import_public_image
-//   - tag_image, build_image_from_repo, get_job, wait_job
+//   - list_apps, get_app, get_app_images, swap_image, create_app
+//   - import_public_image, tag_image, get_image, build_image_from_repo, get_job
 //   - get_logs (needs AZURE_LOG_ANALYTICS_WORKSPACE_ID)
 //   - get_domain_verification_id, bind_custom_domain, get_domain_status
 //     (custom domains + managed certificates; the managed certificate
@@ -127,32 +127,32 @@ func main() {
 	}, getAppImages)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "swap_image",
-		Description: "Start swapping an app to a new image (repo:tag or repo@sha256:<digest>; tags resolve to a digest so the swap is always digest-pinned). Returns immediately with the new revision name as the indicator — it does not wait for provisioning or health, and never rolls back on its own. Updating is two detached steps: build_image_from_repo returns a job_id to poll with get_job; only swap on build success, then poll get_app_images until the new revision is healthy and serving, rolling back explicitly with rollback_to_revision if it is not. Old revision is kept for rollback. Give rollback_to_revision instead to reactivate a previous revision. Never deploys an untagged digest: a digest-only image must already have a tag in ACR (use tag_image first).",
+		Description: "Start swapping an app to a new image (repo:tag or repo@sha256:<digest>; tags resolve to a digest so the swap is always digest-pinned). Returns immediately with the new revision name as the indicator — it does not wait for provisioning or health, and never rolls back on its own. Updating is two detached steps: build_image_from_repo returns a job_id to poll with get_job; only swap on build success, then poll get_app_images until the new revision is healthy and serving. Rollback is just a swap to the previous image's tag (get_app_images shows the tags). Never deploys an untagged digest: a digest-only image must already have a tag in ACR (use tag_image first).",
 	}, swapImage)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "create_app",
-		Description: "Create a new Container App in the sandbox resource group from an image already in this ACR. transport http (default) for websites/web APIs: HTTPS only (http redirects); other apps call the returned internal_url, and external_ingress (default true) also makes it public. transport tcp for Redis/databases: internal only, other apps connect to <app>:<exposed_port>. Sandbox defaults: 0.25 vCPU / 0.5Gi, scale to zero (min 0, max 1); caps 1 vCPU, 3 replicas. env_vars for settings, secrets for passwords (never returned). Runs with a pull-only identity. Refuses if the app exists (use swap_image). Blocks until the first revision is healthy, up to about 8 minutes.",
+		Description: "Create a new Container App in the sandbox resource group from an image already in this ACR. transport http (default) for websites/web APIs: HTTPS only (http redirects); other apps call the returned internal_url, and external_ingress (default true) also makes it public. transport tcp for Redis/databases: internal only, other apps connect to <app>:<exposed_port>. Sandbox defaults: 0.25 vCPU / 0.5Gi, scale to zero (min 0, max 1); caps 1 vCPU, 3 replicas. env_vars for settings, secrets for passwords (never returned). Runs with a pull-only identity. Refuses if the app exists (use swap_image). Returns immediately with the app and first revision names; poll get_app_images until the revision is healthy.",
 	}, createApp)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "import_public_image",
-		Description: "Copy a public image (e.g. redis:7.4, postgres:16-alpine) from docker.io, mcr.microsoft.com, ghcr.io or quay.io into this ACR under an explicit version tag (never :latest), so sandbox apps can run it with create_app. Never overwrites an existing tag.",
+		Description: "Start copying a public image (e.g. redis:7.4, postgres:16-alpine) from docker.io, mcr.microsoft.com, ghcr.io or quay.io into this ACR under an explicit version tag (never :latest), so sandbox apps can run it with create_app. Never overwrites an existing tag. Returns immediately with the target repo:tag; poll get_image until it exists.",
 	}, importPublicImage)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "tag_image",
-		Description: "Tag an image in ACR by name: copy an existing tag or digest to a new versioned tag. The new tag must not be 'latest'. Every image must have a tag so it can be tracked.",
+		Description: "Start tagging an image in ACR by name: copy an existing tag or digest to a new versioned tag. The new tag must not be 'latest'. Every image must have a tag so it can be tracked. Returns immediately with the target repo:tag; poll get_image until it exists.",
 	}, tagImage)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "build_image_from_repo",
-		Description: "Build an image from a public GitHub repo with ACR Tasks (no local Docker). Inputs: repo URL, ref (default main), Dockerfile path (default Dockerfile), repository, and a REQUIRED versioned tag — every image must have a tag. Returns a job_id immediately; poll it with get_job / wait_job. Digest is reported once the build succeeds.",
+		Description: "Build an image from a public GitHub repo with ACR Tasks (no local Docker). Inputs: repo URL, ref (default main), Dockerfile path (default Dockerfile), repository, and a REQUIRED versioned tag — every image must have a tag. Returns a job_id immediately; poll it with get_job. Digest is reported once the build succeeds.",
 	}, buildImageFromRepo)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_job",
 		Description: "Get the status of an ACR build job started by build_image_from_repo: status, terminal or not, output images with tags and digests, created/finished times.",
 	}, getJob)
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "wait_job",
-		Description: "Wait for an ACR build job (from build_image_from_repo) to finish, polling up to timeout_seconds (5-300, default 45), then return its status. Call again if it timed out.",
-	}, waitJob)
+		Name:        "get_image",
+		Description: "Look up one repo:tag in ACR: whether it exists yet, and the digest it points at. Poll this after tag_image / import_public_image until the image exists, or use it anytime to check what a tag points at.",
+	}, getImage)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_logs",
 		Description: "Console logs for a Container App (optionally one revision), newest-first reversed to chronological order. Needs AZURE_LOG_ANALYTICS_WORKSPACE_ID.",

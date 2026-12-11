@@ -2,7 +2,7 @@
 Go MCP server that lets AI agents safely build, deploy and manage containers in a scoped Azure sandbox.
 Runs on Azure Container Apps; the image is built in Azure with ACR Tasks (`az acr build`), so no local Docker is needed.
 
-**Status:** milestone 1 — container tools implemented (`list_apps`, `get_app`, `get_app_images`, `swap_image`, `create_app`, `import_public_image`, `tag_image`, `build_image_from_repo`, `get_job`, `wait_job`, `get_logs`, plus `echo`/`wait`) and custom-domain tools (`get_domain_verification_id`, `bind_custom_domain`, `get_domain_status`). Implemented and compile-tested locally Dec 9–10, 2026 (`go vet` + `go build` pass, local MCP smoke test lists all 15 tools). Live-verified against TJ's deployed server Dec 10, 2026 via Marley: `echo` (server version `3def9af`), `list_apps` (sandbox RG `rg-azsbx-sandbox`, 0 apps), `build_image_from_repo` + `wait_job` (pata-website `initial-concept`, job `ca3`, Succeeded in ~20s). `create_app`, `swap_image`, `tag_image`, `get_logs` and the domain tools are not yet verified live. See [docs/design.md](docs/design.md).
+**Status:** milestone 1 — container tools implemented (`list_apps`, `get_app`, `get_app_images`, `swap_image`, `create_app`, `import_public_image`, `tag_image`, `build_image_from_repo`, `get_job`, `get_image`, `get_logs`, plus `echo`/`wait`) and custom-domain tools (`get_domain_verification_id`, `bind_custom_domain`, `get_domain_status`). Implemented and compile-tested locally Dec 9–10, 2026 (`go vet` + `go build` pass, local MCP smoke test lists all 15 tools). Live-verified against TJ's deployed server Dec 10, 2026 via Marley: `echo` (server version `3def9af`), `list_apps` (sandbox RG `rg-azsbx-sandbox`, 0 apps), `build_image_from_repo` + `wait_job` (pata-website `initial-concept`, job `ca3`, Succeeded in ~20s). `create_app`, `swap_image`, `tag_image`, `get_logs` and the domain tools are not yet verified live. See [docs/design.md](docs/design.md).
 
 **Tag rule:** every image, first or new, must always have a tag so it can be tracked. Builds require a versioned tag (`latest` is rejected), swaps are always digest-pinned, and a digest with no tag cannot be deployed until `tag_image` names it.
 
@@ -51,7 +51,7 @@ vars on every deploy (`AZURE_SUBSCRIPTION_ID`, `AZURE_SANDBOX_RESOURCE_GROUP`,
 `AZURE_PROTECTED_REPOSITORIES`) — no manual step. Then test:
 
 1. `tools/call list_apps` — should list the sandbox apps (empty is fine if none exist yet).
-2. `build_image_from_repo` on a small public repo with a versioned tag, then `wait_job` until `Succeeded` — `get_job` reports the digest.
+2. `build_image_from_repo` on a small public repo with a versioned tag, then poll `get_job` until `Succeeded` — it reports the digest.
 3. `create_app` from the built image (`app`, `image` repo:tag, `target_port` for the container) — returns the app URL once the first revision is healthy.
 4. `swap_image` on a test app to a new `repo:tag` — new revision goes healthy, old revision stays listed in `get_app_images`.
 5. `tag_image` to give a digest a new tag; `get_logs` against a real app.

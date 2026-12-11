@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -46,9 +45,10 @@ import (
 // at containerAppsAPIVersion, the same direct-ARM pattern scheduleRun and
 // managed certificates use. Reads/polls still go through the SDK.
 //
-// Blocks until the first revision is healthy (create up to ~5 min, then up
-// to ~3 min for health). An idle scale-to-zero revision reports health
-// "None", which counts as healthy.
+// Returns as soon as Azure accepts the create, with the app name and the
+// first revision's name as indicators; the caller polls get_app /
+// get_app_images until the revision is healthy. No step blocks on a
+// hard-coded wait (the detached-steps design, Dec 11, 2026).
 // ---------------------------------------------------------------------------
 
 const containerAppsAPIVersion = "2024-03-01"
@@ -263,6 +263,7 @@ func createApp(ctx context.Context, req *mcp.CallToolRequest, in CreateAppIn) (*
 	if len(env) > 0 {
 		container["env"] = env
 	}
+	suffix := revisionSuffix(ref.Tag)
 	imageTag := ref.Repository + ":" + ref.Tag
 	if len(imageTag) > 256 {
 		imageTag = imageTag[:256]
@@ -282,8 +283,9 @@ func createApp(ctx context.Context, req *mcp.CallToolRequest, in CreateAppIn) (*
 			"managedEnvironmentId": envID,
 			"configuration":        configuration,
 			"template": map[string]any{
-				"containers": []any{container},
-				"scale":      map[string]any{"minReplicas": minReplicas, "maxReplicas": maxReplicas},
+				"revisionSuffix": suffix,
+				"containers":     []any{container},
+				"scale":          map[string]any{"minReplicas": minReplicas, "maxReplicas": maxReplicas},
 			},
 		},
 	}
@@ -298,83 +300,44 @@ func createApp(ctx context.Context, req *mcp.CallToolRequest, in CreateAppIn) (*
 		return nil, CreateAppOut{}, fmt.Errorf("%w (if this is a permission error, re-run deploy/grant-roles.ps1)", armError(status, raw, "creating app "+in.App))
 	}
 
-	// --- wait for provisioning, then for the first revision ------------------
-	// Azure keeps creating even if this MCP request is cancelled, so the
-	// waits run on a context detached from it (bounded by their own timeouts).
-	waitCtx := context.WithoutCancel(ctx)
-	revision, fqdn, err := waitAppProvisioned(waitCtx, clients, in.App, 5*time.Minute)
-	if err != nil {
-		return nil, CreateAppOut{}, err
-	}
-	healthy, healthErr := waitRevisionHealthy(waitCtx, clients, in.App, revision, 3*time.Minute)
-	if !healthy {
-		return nil, CreateAppOut{}, fmt.Errorf("app %q was created but revision %q did not become healthy (%v): check get_logs for %q, then swap_image to a fixed image", in.App, revision, healthErr, in.App)
+	// --- return immediately; the caller polls for health ---------------------
+	// The revision name is known because we set the suffix. The FQDN follows
+	// the environment pattern (<app>.<default-domain>, or
+	// <app>.internal.<default-domain> for internal apps); get_app confirms it
+	// once provisioning finishes.
+	revision := in.App + "--" + suffix
+	fqdn := ""
+	if envResp.Properties != nil {
+		if domain := strVal(envResp.Properties.DefaultDomain); domain != "" {
+			if external {
+				fqdn = in.App + "." + domain
+			} else {
+				fqdn = in.App + ".internal." + domain
+			}
+		}
 	}
 
 	out := CreateAppOut{
 		App: in.App, Transport: transport, Image: image, Tag: ref.Tag, Digest: ref.Digest,
 		Revision: revision, CPU: cpu, Memory: memory, MinReplicas: minReplicas, MaxReplicas: maxReplicas,
 		EnvVarNames: envNames, SecretNames: secretNames,
-		Status: "created: app is provisioned and healthy",
+		Status: "create started: poll get_app_images until revision " + revision + " is healthy and serving; if it is not, check get_logs, then swap_image to a fixed image",
 	}
 	if transport == "tcp" {
 		out.InternalURL = fmt.Sprintf("%s:%d", in.App, exposedPort)
 		out.ConnectHint = fmt.Sprintf("Other apps in the environment connect to host %q, port %d (e.g. set HOST=%s and PORT=%d in their env_vars). Not reachable from the internet.", in.App, exposedPort, in.App, exposedPort)
-	} else {
-		if fqdn != "" {
-			out.InternalURL = "https://" + fqdn
-		} else {
-			out.InternalURL = "https://" + in.App
-		}
+	} else if fqdn != "" {
+		out.InternalURL = "https://" + fqdn
 		if external {
 			out.URL = out.InternalURL
-			out.ConnectHint = "Public and for other apps: " + out.URL + " (HTTPS only; http:// redirects)."
+			out.ConnectHint = "Public and for other apps: " + out.URL + " (HTTPS only; http:// redirects). Confirm with get_app once provisioned."
 		} else {
-			out.ConnectHint = "Internal only: other apps in the environment call " + out.InternalURL + " (HTTPS; http:// redirects). Not reachable from the internet."
+			out.ConnectHint = "Internal only: other apps in the environment call " + out.InternalURL + " (HTTPS; http:// redirects). Not reachable from the internet. Confirm with get_app once provisioned."
 		}
+	} else {
+		out.ConnectHint = "Poll get_app for the app's URL once provisioning finishes."
 	}
 	return nil, out, nil
-}
-
-// waitAppProvisioned polls the app until its provisioning state is
-// Succeeded (returns the latest revision and FQDN) or Failed/Canceled.
-func waitAppProvisioned(ctx context.Context, clients *azureClients, app string, timeout time.Duration) (revision, fqdn string, err error) {
-	appsClient, err := clients.appsClient()
-	if err != nil {
-		return "", "", err
-	}
-	deadline := time.Now().Add(timeout)
-	last := ""
-	for {
-		resp, err := appsClient.Get(ctx, clients.cfg.SandboxRG, app, nil)
-		if err == nil && resp.Properties != nil {
-			state := ""
-			if resp.Properties.ProvisioningState != nil {
-				state = string(*resp.Properties.ProvisioningState)
-			}
-			last = state
-			switch state {
-			case "Succeeded":
-				revision = strVal(resp.Properties.LatestRevisionName)
-				if resp.Properties.Configuration != nil && resp.Properties.Configuration.Ingress != nil {
-					fqdn = strVal(resp.Properties.Configuration.Ingress.Fqdn)
-				}
-				if revision != "" {
-					return revision, fqdn, nil
-				}
-			case "Failed", "Canceled":
-				return "", "", fmt.Errorf("creating app %q ended in state %s: check get_logs and the image's port; the app exists in a failed state — fix it with swap_image, or delete it in the portal and create again", app, state)
-			}
-		}
-		if time.Now().After(deadline) {
-			return "", "", fmt.Errorf("app %q is still provisioning after %s (last state %q): Azure keeps going — check get_app in a minute before retrying", app, timeout, last)
-		}
-		select {
-		case <-ctx.Done():
-			return "", "", ctx.Err()
-		case <-time.After(10 * time.Second):
-		}
-	}
 }
 
 // buildEnvAndSecrets turns the agent's env_vars and secrets maps into the
