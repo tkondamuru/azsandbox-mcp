@@ -13,7 +13,6 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm/runtime"
 	azruntime "github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/appcontainers/armappcontainers"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -309,9 +308,9 @@ func (c *azureClients) environmentStaticIP(ctx context.Context, envID string) (s
 // Best effort: a failure is returned as an error for the caller to
 // record, never as a reason to fail a read-only tool outright.
 func (c *azureClients) analyzeHostname(ctx context.Context, app, domain string) (*armappcontainers.CustomHostnameAnalysisResultProperties, error) {
-	url := fmt.Sprintf("https://management.azure.com/subscriptions/%s/resourceGroups/%s/providers/Microsoft.App/containerApps/%s/listCustomHostNameAnalysis?api-version=%s&customHostname=%s",
+	endpoint := fmt.Sprintf("https://management.azure.com/subscriptions/%s/resourceGroups/%s/providers/Microsoft.App/containerApps/%s/listCustomHostNameAnalysis?api-version=%s&customHostname=%s",
 		c.cfg.SubscriptionID, c.cfg.SandboxRG, app, hostnameAnalysisAPIVersion, url.QueryEscape(domain))
-	status, raw, err := c.armDo(ctx, http.MethodPost, url, nil)
+	status, raw, err := c.armDo(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("hostname analysis for %q failed: %w", domain, err)
 	}
@@ -620,54 +619,120 @@ func (c *azureClients) waitManagedCertificate(ctx context.Context, envRG, envNam
 // minimal envelope: Container Apps Update is a PATCH, so fields it does
 // not mention are preserved.
 func (c *azureClients) patchCustomDomain(ctx context.Context, app, domain string, bindingType armappcontainers.BindingType, certificateID string) error {
-	appsClient, err := c.appsClient()
-	if err != nil {
-		return err
-	}
-	resp, err := appsClient.Get(ctx, c.cfg.SandboxRG, app, nil)
+	// Direct ARM at containerAppsAPIVersion, not the SDK (which pins
+	// 2022-03-01): read the app's FULL ingress object, change only its
+	// customDomains, and PATCH the whole ingress back. Sending the complete
+	// ingress keeps fields the old SDK cannot see (tcp transport,
+	// exposedPort, additional ports, IP rules) exactly as they are.
+	appURL := c.armAppURL(app)
+	status, raw, err := c.armDo(ctx, http.MethodGet, appURL, nil)
 	if err != nil {
 		return fmt.Errorf("could not get app %q in %s: %w", app, c.cfg.SandboxRG, err)
 	}
-	var domains []*armappcontainers.CustomDomain
-	if resp.Properties != nil && resp.Properties.Configuration != nil && resp.Properties.Configuration.Ingress != nil {
-		domains = resp.Properties.Configuration.Ingress.CustomDomains
+	if status != http.StatusOK {
+		return armError(status, raw, "reading app "+app)
 	}
-	entry := &armappcontainers.CustomDomain{
-		Name:        to.Ptr(domain),
-		BindingType: to.Ptr(bindingType),
+	var current struct {
+		Properties struct {
+			Configuration struct {
+				Ingress map[string]any `json:"ingress"`
+			} `json:"configuration"`
+		} `json:"properties"`
 	}
+	if err := json.Unmarshal(raw, &current); err != nil {
+		return fmt.Errorf("could not parse app %q: %w", app, err)
+	}
+	ingress := current.Properties.Configuration.Ingress
+	if ingress == nil {
+		return fmt.Errorf("app %q has no ingress, so a custom domain cannot be bound: enable ingress first", app)
+	}
+	delete(ingress, "fqdn") // read-only
+
+	entry := map[string]any{"name": domain, "bindingType": string(bindingType)}
 	if certificateID != "" {
-		entry.CertificateID = to.Ptr(certificateID)
+		entry["certificateId"] = certificateID
 	}
+	var domains []any
 	found := false
-	for i, d := range domains {
-		if d != nil && d.Name != nil && strings.EqualFold(*d.Name, domain) {
-			domains[i] = entry
-			found = true
+	if existing, ok := ingress["customDomains"].([]any); ok {
+		for _, d := range existing {
+			if m, ok := d.(map[string]any); ok {
+				if name, _ := m["name"].(string); strings.EqualFold(name, domain) {
+					if !found {
+						domains = append(domains, entry)
+						found = true
+					}
+					continue
+				}
+			}
+			domains = append(domains, d)
 		}
 	}
 	if !found {
 		domains = append(domains, entry)
 	}
-	envelope := armappcontainers.ContainerApp{
-		Properties: &armappcontainers.ContainerAppProperties{
-			Configuration: &armappcontainers.Configuration{
-				Ingress: &armappcontainers.Ingress{
-					CustomDomains: domains,
-				},
-			},
-		},
-	}
-	updateCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	poller, err := appsClient.BeginUpdate(updateCtx, c.cfg.SandboxRG, app, envelope, nil)
+	ingress["customDomains"] = domains
+
+	body := map[string]any{"properties": map[string]any{"configuration": map[string]any{"ingress": ingress}}}
+	status, raw, err = c.armDo(ctx, http.MethodPatch, appURL, body)
 	if err != nil {
 		return fmt.Errorf("could not start custom-domain update for app %q: %w", app, err)
 	}
-	if _, err := poller.PollUntilDone(updateCtx, nil); err != nil {
-		return fmt.Errorf("custom-domain update for app %q did not complete: %w", app, err)
+	if status != http.StatusOK && status != http.StatusAccepted && status != http.StatusCreated {
+		return armError(status, raw, fmt.Sprintf("binding %q to app %q", domain, app))
 	}
-	return nil
+	return c.waitCustomDomainApplied(ctx, app, domain, string(bindingType), certificateID, 5*time.Minute)
+}
+
+// waitCustomDomainApplied polls the app (direct ARM) until the PATCH has
+// landed: provisioning Succeeded AND the domain shows the requested binding
+// and certificate. Checking the entry, not just the state, avoids returning
+// early on the app's previous "Succeeded" before the update starts.
+func (c *azureClients) waitCustomDomainApplied(ctx context.Context, app, domain, bindingType, certificateID string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	last := ""
+	for {
+		status, raw, err := c.armDo(ctx, http.MethodGet, c.armAppURL(app), nil)
+		if err == nil && status == http.StatusOK {
+			var a struct {
+				Properties struct {
+					ProvisioningState string `json:"provisioningState"`
+					Configuration     struct {
+						Ingress struct {
+							CustomDomains []struct {
+								Name          string `json:"name"`
+								BindingType   string `json:"bindingType"`
+								CertificateID string `json:"certificateId"`
+							} `json:"customDomains"`
+						} `json:"ingress"`
+					} `json:"configuration"`
+				} `json:"properties"`
+			}
+			if json.Unmarshal(raw, &a) == nil {
+				state := a.Properties.ProvisioningState
+				last = state
+				if strings.EqualFold(state, "Failed") || strings.EqualFold(state, "Canceled") {
+					return fmt.Errorf("custom-domain update for app %q ended in state %s", app, state)
+				}
+				if strings.EqualFold(state, "Succeeded") {
+					for _, d := range a.Properties.Configuration.Ingress.CustomDomains {
+						if strings.EqualFold(d.Name, domain) && strings.EqualFold(d.BindingType, bindingType) &&
+							(certificateID == "" || strings.EqualFold(d.CertificateID, certificateID)) {
+							return nil
+						}
+					}
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("custom-domain update for app %q did not complete within %s (last state %q): check get_domain_status", app, timeout, last)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 // findCustomDomain returns the app's current entry for a domain, or nil.

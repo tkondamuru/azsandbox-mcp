@@ -263,3 +263,17 @@ api-version 2024-03-01 (`tools_endpoints.go`) because the SDK in go.mod
 cannot see TCP `exposedPort`; one paged list call for `list_apps`. If that
 read fails, the tools fall back to the SDK view and say so in
 `endpoints_note`. The old ambiguous `url` field is removed.
+
+## Custom-domain bind over REST (Dec 11, 2026)
+`patchCustomDomain` no longer uses the SDK (pinned to api-version
+2022-03-01). It GETs the app at 2024-03-01, takes the FULL ingress object,
+replaces only `customDomains` (other domains kept, name match
+case-insensitive), drops read-only `fqdn`, and PATCHes the whole ingress
+back. This keeps fields the old SDK cannot see — tcp transport,
+`exposedPort`, additional ports, IP restrictions — exactly as they were;
+secrets and registries are never sent. Completion is confirmed by polling
+until provisioning is `Succeeded` **and** the domain shows the requested
+binding/certificate, so it cannot return early on the app's previous state.
+With the hostname analysis (also direct REST at 2024-03-01), the whole
+domain flow — verify, bind, managed certificate, status — now bypasses the
+old SDK.
