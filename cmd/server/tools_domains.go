@@ -13,6 +13,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm/runtime"
 	azruntime "github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/appcontainers/armappcontainers"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -67,6 +68,11 @@ import (
 //     instantly for the same DNS records. A failed check now also
 //     surfaces Azure's failure detail and the records Azure can see,
 //     so the error says why instead of just repeating the records.
+//     Note the 2024-03-01 response is FLAT (x-ms-client-flatten) —
+//     the fields are top-level, not under "properties", so the tool
+//     parses them with its own struct and maps them onto the SDK
+//     Properties shape; unmarshalling into the SDK type silently
+//     yields nil Properties and a false "not verified".
 //
 // Permissions note: the MCP identity has Contributor on the sandbox
 // resource group only (setup.ps1). The Container App lives there, so
@@ -298,6 +304,36 @@ func (c *azureClients) environmentStaticIP(ctx context.Context, envID string) (s
 	return staticIP, strVal(resp.Location), nil
 }
 
+// hostnameAnalysisResult is the wire shape of listCustomHostNameAnalysis
+// at api-version 2024-03-01. Unlike the SDK's 2022-03-01 type, the
+// 2024-03-01 result is FLAT (x-ms-client-flatten in the swagger): the
+// fields sit at the top level, not under a "properties" object, and
+// the failure info is a flat {code, message} object, not wrapped in
+// "error". Unmarshalling the 2024-03-01 response into the SDK type
+// silently yields nil Properties — which the tool then reads as "not
+// verified" with no detail at all. That is exactly what happened on
+// Dec 10, 2026 for pata.kondulabs.app: the first direct-ARM fix
+// (6a1d3ea) changed the api-version but kept the SDK type, so the
+// bind still failed with the same bare error and the verification
+// tool showed no test result or records. Parse flat, then map onto
+// the SDK Properties shape so the callers stay unchanged.
+type hostnameAnalysisResult struct {
+	HostName                            string `json:"hostName"`
+	IsHostnameAlreadyVerified           bool   `json:"isHostnameAlreadyVerified"`
+	CustomDomainVerificationTest        string `json:"customDomainVerificationTest"`
+	CustomDomainVerificationFailureInfo *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"customDomainVerificationFailureInfo"`
+	HasConflictOnManagedEnvironment   bool     `json:"hasConflictOnManagedEnvironment"`
+	ConflictingContainerAppResourceID string   `json:"conflictingContainerAppResourceId"`
+	CNameRecords                      []string `json:"cNameRecords"`
+	TxtRecords                        []string `json:"txtRecords"`
+	ARecords                          []string `json:"aRecords"`
+	AlternateCNameRecords             []string `json:"alternateCNameRecords"`
+	AlternateTxtRecords               []string `json:"alternateTxtRecords"`
+}
+
 // analyzeHostname runs ListCustomHostNameAnalysis for a domain via a
 // direct ARM call — NOT the generated SDK. The SDK (armappcontainers
 // v1.1.0) pins api-version 2022-03-01 for this call, and on Dec 10,
@@ -317,11 +353,39 @@ func (c *azureClients) analyzeHostname(ctx context.Context, app, domain string) 
 	if status < 200 || status >= 300 {
 		return nil, armError(status, raw, fmt.Sprintf("hostname analysis for %q", domain))
 	}
-	var result armappcontainers.CustomHostnameAnalysisResult
-	if err := json.Unmarshal(raw, &result); err != nil {
+	var flat hostnameAnalysisResult
+	if err := json.Unmarshal(raw, &flat); err != nil {
 		return nil, fmt.Errorf("hostname analysis for %q returned an unreadable response: %w", domain, err)
 	}
-	return result.Properties, nil
+	return mapHostnameAnalysis(flat), nil
+}
+
+// mapHostnameAnalysis maps the flat 2024-03-01 analysis response onto
+// the SDK Properties shape the callers already use.
+func mapHostnameAnalysis(flat hostnameAnalysisResult) *armappcontainers.CustomHostnameAnalysisResultProperties {
+	props := &armappcontainers.CustomHostnameAnalysisResultProperties{
+		HostName:                          to.Ptr(flat.HostName),
+		IsHostnameAlreadyVerified:         to.Ptr(flat.IsHostnameAlreadyVerified),
+		HasConflictOnManagedEnvironment:   to.Ptr(flat.HasConflictOnManagedEnvironment),
+		ConflictingContainerAppResourceID: to.Ptr(flat.ConflictingContainerAppResourceID),
+		CNameRecords:                      strPtrSlice(flat.CNameRecords),
+		TxtRecords:                        strPtrSlice(flat.TxtRecords),
+		ARecords:                          strPtrSlice(flat.ARecords),
+		AlternateCNameRecords:             strPtrSlice(flat.AlternateCNameRecords),
+		AlternateTxtRecords:               strPtrSlice(flat.AlternateTxtRecords),
+	}
+	if flat.CustomDomainVerificationTest != "" {
+		props.CustomDomainVerificationTest = to.Ptr(armappcontainers.DNSVerificationTestResult(flat.CustomDomainVerificationTest))
+	}
+	if fi := flat.CustomDomainVerificationFailureInfo; fi != nil && (fi.Code != "" || fi.Message != "") {
+		props.CustomDomainVerificationFailureInfo = &armappcontainers.DefaultErrorResponse{
+			Error: &armappcontainers.DefaultErrorResponseError{
+				Code:    to.Ptr(fi.Code),
+				Message: to.Ptr(fi.Message),
+			},
+		}
+	}
+	return props
 }
 
 // analysisDetail renders what Azure's hostname analysis actually saw —
@@ -362,6 +426,17 @@ func strSlice(in []*string) []string {
 		if s != nil {
 			out = append(out, *s)
 		}
+	}
+	return out
+}
+
+// strPtrSlice is the reverse of strSlice: plain strings to []*string,
+// for mapping the flat analysis response onto the SDK Properties shape.
+func strPtrSlice(in []string) []*string {
+	out := []*string{}
+	for _, s := range in {
+		s := s
+		out = append(out, &s)
 	}
 	return out
 }

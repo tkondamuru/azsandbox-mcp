@@ -167,8 +167,12 @@ env credentials locally).
       passed instantly for the same records and public resolvers
       confirmed them — so the analysis now goes direct over ARM at
       api-version 2024-03-01 (see the fix in tools_domains.go), and
-      a failed check surfaces Azure's failure detail. Needs a
-      redeploy, then a live bind retest.**
+      a failed check surfaces Azure's failure detail. Second fix
+      (Dec 11, 2026, still to redeploy + retest): the 2024-03-01
+      analysis response is FLAT, not nested under "properties", so
+      unmarshalling it into the SDK type silently yielded nil
+      Properties and the bind still failed bare — the tool now
+      parses the flat shape and maps it onto the SDK type.**
    c. `get_domain_status` → `certificate_pending` while DigiCert
       issues, then `secured`; `https://<domain>` serves the app.
    d. If any environment/managed-certificate call comes back 403,
