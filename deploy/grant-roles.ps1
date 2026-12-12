@@ -70,6 +70,12 @@ foreach ($id in ($selfOp -split "`n" | Where-Object { $_ })) {
 }
 Grant-Role 'Managed Identity Operator' $appsIdentity.id $appsIdentityName
 
+Write-Host '> resource providers' -ForegroundColor Yellow
+# attach_storage creates a storage account per app
+$state = Invoke-Az provider show --namespace Microsoft.Storage --query registrationState -o tsv
+if ($state -ne 'Registered') { Invoke-Az provider register --namespace Microsoft.Storage --wait | Out-Null; Write-Host '  + Microsoft.Storage registered' -ForegroundColor Green }
+else { Write-Host '  = Microsoft.Storage (already registered)' }
+
 Write-Host '> registry' -ForegroundColor Yellow
 $acrId = Invoke-Az acr show -n $cfg.acrName --query id -o tsv
 # sandbox apps: pull only

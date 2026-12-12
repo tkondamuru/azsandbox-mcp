@@ -123,7 +123,7 @@ func main() {
 	}, getApp)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_app_images",
-		Description: "For one app, show the current image (tag + digest) and all previous images from its revision history, newest first, with revision name, active/traffic weight, health and created time.",
+		Description: "For one app, show the current image (tag + digest) and all previous images from its revision history, newest first, with revision name, active/traffic weight, health and created time. This is the poll target after create_app / swap_image / attach_storage: a revision is ready when provisioning_state is Succeeded and health_state is Healthy, or None (provisioned and scaled to zero, which is normal with min_replicas 0). Unhealthy or Failed means check get_logs.",
 	}, getAppImages)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "swap_image",
@@ -169,6 +169,11 @@ func main() {
 		Name:        "get_domain_status",
 		Description: "Status of a custom-domain binding: not_bound, dns_pending, certificate_pending, secured, failed, or bound_no_tls, with the certificate's provisioning state and the DNS verification Azure can see. Read-only — poll it while a managed certificate is being issued (it takes minutes). With wait_seconds (0-300) it polls in-process until secured or failed.",
 	}, getDomainStatus)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "attach_storage",
+		Description: "Give a sandbox app a persistent SQLite database. The app just opens DATABASE_PATH (/data/app.db; DATABASE_URL also set) — no storage code. Behind it: a per-app storage account, and Litestream (restore on start + continuous replication to Blob, ~1s) added as an init container and sidecar; the storage key goes only to those two containers. Forces max_replicas 1 (single writer). Needs a Litestream image in this ACR: import_public_image source litestream/litestream:<0.5.x tag>, then pass litestream_image. Never waits: if the new storage account is still provisioning it says so — call again (idempotent); otherwise it starts the update and returns the new revision name to poll with get_app_images.",
+	}, attachStorage)
 
 	// Stateless + JSON responses: no server-side sessions, so a restart or
 	// scale-to-zero never strands a client with a dead session ID.

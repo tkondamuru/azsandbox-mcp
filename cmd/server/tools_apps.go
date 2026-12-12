@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/appcontainers/armappcontainers"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -416,7 +415,7 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 	}
 	newImage := ref.String(clients.cfg.acrLoginServer())
 
-	newRevision, err := clients.startRollout(ctx, appResp.ContainerApp, in.App, newImage, ref.Tag, multipleMode)
+	newRevision, err := clients.startRollout(ctx, in.App, newImage, ref.Tag, multipleMode)
 	if err != nil {
 		return nil, SwapImageOut{}, err
 	}
@@ -447,19 +446,35 @@ func swapImage(ctx context.Context, req *mcp.CallToolRequest, in SwapImageIn) (*
 //
 // The returned revision name is "<app>--<suffix>" with the suffix this
 // call generated, so it is known without polling Azure for it.
-func (c *azureClients) startRollout(ctx context.Context, live armappcontainers.ContainerApp, app, image, suffixTag string, multipleMode bool) (newRevision string, err error) {
-	// PATCH only the template (fetched live, image changed, revision suffix
-	// bumped so a new revision is created). Configuration is left out of the
-	// body entirely, so ingress (including TCP exposedPort, which this older
-	// SDK cannot represent), registries, secrets and custom domains are
-	// untouched. Env vars, resources and scale come from the live template.
-	if live.Properties == nil || live.Properties.Template == nil || len(live.Properties.Template.Containers) == 0 || live.Properties.Template.Containers[0] == nil {
-		return "", fmt.Errorf("app %q has no container template to update", app)
+func (c *azureClients) startRollout(ctx context.Context, app, image, suffixTag string, multipleMode bool) (newRevision string, err error) {
+	// Read the template as RAW JSON at containerAppsAPIVersion, change only
+	// the first container's image and the revision suffix, and PATCH the
+	// whole template back. The SDK's Template type (2022-03-01) has no
+	// initContainers (attach_storage's Litestream restore step) and none of
+	// the newer template fields; round-tripping through it would silently
+	// drop them from the app. The raw template keeps everything as is.
+	// Configuration is left out of the body entirely, so ingress, registries,
+	// secrets and custom domains are untouched.
+	status, raw, err := c.armDo(ctx, http.MethodGet, c.armAppURL(app), nil)
+	if err != nil {
+		return "", fmt.Errorf("could not read app %q: %w", app, err)
 	}
-	template := *live.Properties.Template
-	template.Containers[0].Image = to.Ptr(image)
+	if status != http.StatusOK {
+		return "", armError(status, raw, "reading app "+app)
+	}
+	var live struct {
+		Properties struct {
+			Template map[string]any `json:"template"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &live); err != nil {
+		return "", fmt.Errorf("could not parse app %q: %w", app, err)
+	}
 	suffix := revisionSuffix(suffixTag)
-	template.RevisionSuffix = to.Ptr(suffix)
+	template, err := swappedTemplate(live.Properties.Template, image, suffix)
+	if err != nil {
+		return "", fmt.Errorf("app %q: %w", app, err)
+	}
 	newRevision = app + "--" + suffix
 
 	// Direct ARM PATCH at containerAppsAPIVersion (2024-03-01), NOT the
@@ -471,7 +486,7 @@ func (c *azureClients) startRollout(ctx context.Context, live armappcontainers.C
 	// app's workload profile, ingress, registries, secrets and custom
 	// domains stay exactly as they are.
 	log.Printf("swap app=%s image=%s new_revision=%q starting rollout", app, image, newRevision)
-	if err := c.patchAppTemplate(ctx, app, &template); err != nil {
+	if err := c.patchAppTemplate(ctx, app, template); err != nil {
 		log.Printf("swap app=%s patch failed: %v", app, err)
 		return "", fmt.Errorf("could not start image swap for app %q: %w", app, err)
 	}
@@ -489,32 +504,44 @@ func (c *azureClients) startRollout(ctx context.Context, live armappcontainers.C
 	return newRevision, nil
 }
 
-// templatePatchBody builds the direct-ARM PATCH body for a template
-// update: only the template, nothing else. The template is marshalled
-// from the SDK type, which has no workload-profile field, so the PATCH
-// cannot send one — and at 2024-03-01 fields it does not mention are
-// preserved on the app.
-func templatePatchBody(template *armappcontainers.Template) (map[string]any, error) {
-	tmplJSON, err := json.Marshal(template)
-	if err != nil {
-		return nil, fmt.Errorf("could not encode the app template: %w", err)
+// swappedTemplate returns the live raw template with only the first
+// container's image and the revision suffix changed. Everything else —
+// other containers (e.g. the Litestream sidecar), initContainers,
+// volumes, scale, env, probes — is passed through untouched.
+func swappedTemplate(template map[string]any, image, suffix string) (map[string]any, error) {
+	if template == nil {
+		return nil, fmt.Errorf("no template to update")
 	}
-	return map[string]any{
-		"properties": map[string]any{
-			"template": json.RawMessage(tmplJSON),
-		},
-	}, nil
+	containers, _ := template["containers"].([]any)
+	if len(containers) == 0 {
+		return nil, fmt.Errorf("no container to update")
+	}
+	first, ok := containers[0].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("unreadable container definition")
+	}
+	first["image"] = image
+	containers[0] = first
+	template["containers"] = containers
+	template["revisionSuffix"] = suffix
+	return template, nil
 }
 
-// patchAppTemplate PATCHes an app's template via direct ARM at
-// containerAppsAPIVersion. See startRollout for why the SDK's
-// BeginUpdate (2022-03-01) must not be used for this write.
-func (c *azureClients) patchAppTemplate(ctx context.Context, app string, template *armappcontainers.Template) error {
-	body, err := templatePatchBody(template)
-	if err != nil {
-		return err
+// templatePatchBody builds the direct-ARM PATCH body for a template
+// update: only the template, nothing else.
+func templatePatchBody(template map[string]any) map[string]any {
+	return map[string]any{
+		"properties": map[string]any{
+			"template": template,
+		},
 	}
-	status, raw, err := c.armDo(ctx, http.MethodPatch, c.armAppURL(app), body)
+}
+
+// patchAppTemplate PATCHes an app's raw template via direct ARM at
+// containerAppsAPIVersion. See startRollout for why the SDK must not be
+// used for this write.
+func (c *azureClients) patchAppTemplate(ctx context.Context, app string, template map[string]any) error {
+	status, raw, err := c.armDo(ctx, http.MethodPatch, c.armAppURL(app), templatePatchBody(template))
 	if err != nil {
 		return fmt.Errorf("could not patch app %q: %w", app, err)
 	}

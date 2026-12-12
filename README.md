@@ -114,3 +114,28 @@ as long as the CNAME is **DNS only** (grey cloud), not proxied.
 ## Security
 - Never commit `.azsandbox.local.json` or tokens.
 - The server identity has **Contributor on the sandbox resource group only**.
+
+## Persistent SQLite for an app (`attach_storage`)
+Your app just opens a local SQLite file — no storage code:
+
+```
+DATABASE_PATH=/data/app.db
+DATABASE_URL=sqlite:////data/app.db
+```
+
+`attach_storage(app, litestream_image)` creates a storage account for that app
+and adds Litestream to it: a restore step before the app starts and a sidecar
+that streams every change to Blob (~1 second). Restarts, redeploys and
+scale-to-zero keep the data. One-time: `import_public_image` with source
+`litestream/litestream:<0.5.x tag>`.
+
+Like the other tools it never waits: the first call may answer
+`storage_provisioning` (call it again in ~30s); then it starts the update and
+returns the new revision — poll `get_app_images`.
+
+- `max_replicas` becomes 1 (SQLite has one writer).
+- Use `journal_mode=WAL` and `busy_timeout=5000`.
+- ~1s of writes can be lost on a hard crash; writes to the old revision during a
+  `swap_image` overlap can be lost.
+- The storage key is given only to the Litestream containers, never to your app.
+- Cleanup: delete the app's storage account (`stsbx…`, tagged `app=<name>`).

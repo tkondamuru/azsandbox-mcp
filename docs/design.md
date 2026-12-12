@@ -339,3 +339,37 @@ polls. Changes:
 - Net: still 16 tools, ~160 fewer lines, and no wait/timeout/restore
   logic left in the server. The one remaining opt-in wait is
   `wait_seconds` on the domain tools (default 0 = single read).
+
+## attach_storage: persistent SQLite via Litestream (Dec 12, 2026)
+- **Option A, one storage account per app** (`stsbx` + 16 hex of
+  sha256(subscription/app), tagged `createdBy`, `app`, `purpose=litestream`).
+  Litestream's Azure auth is the account key or managed identity (v0.5+), no
+  SAS; a per-app account makes the key app-scoped. The key is a Container App
+  secret referenced ONLY by the Litestream containers — managed identity would
+  have been reachable from the app container too. No new roles: the MCP
+  identity's Contributor on the sandbox RG covers account create, listKeys,
+  listSecrets and the app PATCH. `grant-roles.ps1` registers Microsoft.Storage.
+- **Wiring** (direct ARM, api 2024-03-01): EmptyDir volume `litestream-data`
+  at `/data` shared by an init container (`litestream-restore`: restore if a
+  replica exists, then `touch` + chmod so non-root apps can write) and a
+  sidecar (`litestream replicate`, `umask 000`), each 0.25 vCPU / 0.5Gi. The
+  app container gets `DATABASE_PATH` / `DATABASE_URL` and the mount; nothing
+  else in its template changes. `max_replicas` forced to 1. Secrets are read
+  with `listSecrets` and sent back in full (a PATCH replaces the array). A
+  fresh `revisionSuffix` makes the new revision name known up front.
+- **Detached, like every other tool:** no waits. A new storage account
+  answers `storage_provisioning` (call again, idempotent); otherwise the tool
+  starts the PATCH and returns `new_revision` to poll with `get_app_images`.
+  An app that already has the volume is left unchanged.
+- **Merge fix in swap_image:** `startRollout` now reads the template as RAW
+  JSON at 2024-03-01 and changes only the first container's image and the
+  suffix. It used to round-trip the template through the SDK's 2022-03-01
+  `Template` type, which has no `initContainers` — a swap on an app with
+  storage would have dropped the Litestream restore step (and any other
+  newer template field). Test: `TestSwappedTemplateKeepsEverythingElse`.
+- **Limits:** ~1s data-loss window on a hard crash; brief old/new revision
+  overlap during `swap_image`; database bounded by ephemeral disk; the
+  Litestream image must have `/bin/sh` (the official image is Alpine-based —
+  verify on first run). Restore flags (`-if-replica-exists`, `-o`) are from
+  the Litestream CLI docs — verify against the pinned 0.5.x version.
+- Not yet: `detach_storage` / cleanup tool, `files` kind (Azure Files mount).
