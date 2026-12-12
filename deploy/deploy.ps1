@@ -7,6 +7,13 @@
   ./deploy/deploy.ps1
 #>
 $ErrorActionPreference = 'Stop'
+
+# Litestream image used by attach_storage (imported into the ACR once, below).
+# Pinned on purpose: 0.5.0 dropped `restore -if-replica-exists` (back in 0.5.1)
+# and had restore bugs; 0.5.2 fixed them. Bump here to upgrade every NEW
+# attach_storage; apps already attached keep the digest they were given.
+$LitestreamVersion = '0.5.2'
+
 $root = Resolve-Path (Join-Path $PSScriptRoot '..')
 $cfg = Get-Content (Join-Path $root '.azsandbox.local.json') -Raw | ConvertFrom-Json
 
@@ -33,6 +40,17 @@ try {
   $image = "$registry/$repo@$digest"
   Write-Host "  image: $image"
 
+  # --- 1b. platform images: Litestream for attach_storage (one-time import) --
+  $lsRepo = 'litestream/litestream'
+  $lsImage = "${lsRepo}:$LitestreamVersion"
+  $haveLs = & az acr repository show -n $cfg.acrName --image $lsImage --query digest -o tsv 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $haveLs) {
+    Write-Host "> importing $lsImage into $($cfg.acrName) (one time)" -ForegroundColor Yellow
+    Invoke-Az acr import -n $cfg.acrName --source "docker.io/$lsImage" --image $lsImage -o none
+  } else {
+    Write-Host "  $lsImage already in $($cfg.acrName)"
+  }
+
   # --- 2. Azure config for the container tools (env vars, no secrets) --------
   $clientId = Invoke-Az identity show --ids $cfg.identityId --query clientId -o tsv
   $workspaceId = Invoke-Az containerapp env show -g $cfg.hostRg -n $cfg.envName `
@@ -57,7 +75,9 @@ try {
     "AZURE_CONTAINERAPPS_ENVIRONMENT=$($cfg.envName)",
     "AZURE_APPS_IDENTITY_ID=$appsIdentityId",
     "AZURE_CONTAINERAPPS_ENVIRONMENT_RESOURCE_GROUP=$($cfg.hostRg)",
-    "AZURE_PROTECTED_REPOSITORIES=$repo"
+    "AZURE_LITESTREAM_IMAGE=$lsImage",
+    # agents may not tag/build/import into the server's own image or the platform Litestream image
+    "AZURE_PROTECTED_REPOSITORIES=$repo,$lsRepo"
   )
 
   # --- 3. create or update the app -------------------------------------------

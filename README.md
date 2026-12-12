@@ -123,11 +123,13 @@ DATABASE_PATH=/data/app.db
 DATABASE_URL=sqlite:////data/app.db
 ```
 
-`attach_storage(app, litestream_image)` creates a storage account for that app
+`attach_storage(app)` creates a storage account for that app
 and adds Litestream to it: a restore step before the app starts and a sidecar
 that streams every change to Blob (~1 second). Restarts, redeploys and
-scale-to-zero keep the data. One-time: `import_public_image` with source
-`litestream/litestream:<0.5.x tag>`.
+scale-to-zero keep the data. The Litestream image is platform-managed:
+`deploy.ps1` imports a pinned version (`$LitestreamVersion`, 0.5.2) into the ACR
+once and sets `AZURE_LITESTREAM_IMAGE`; agents cannot overwrite it (protected
+repository).
 
 Like the other tools it never waits: the first call may answer
 `storage_provisioning` (call it again in ~30s); then it starts the update and

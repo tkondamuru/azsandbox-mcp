@@ -71,7 +71,7 @@ const (
 type AttachStorageIn struct {
 	App             string `json:"app" jsonschema:"Container App name in the sandbox resource group"`
 	Kind            string `json:"kind,omitempty" jsonschema:"sqlite (default and only option for now): persistent SQLite at DATABASE_PATH, replicated to Blob by Litestream."`
-	LitestreamImage string `json:"litestream_image,omitempty" jsonschema:"Litestream image in this ACR as repo:tag, e.g. litestream/litestream:0.5.2. Import it first with import_public_image (source litestream/litestream:<version>). Default: AZURE_LITESTREAM_IMAGE if set."`
+	LitestreamImage string `json:"litestream_image,omitempty" jsonschema:"Optional override, normally leave empty: the platform's pinned Litestream image (AZURE_LITESTREAM_IMAGE, imported by deploy.ps1) is used."`
 }
 
 type AttachStorageOut struct {
@@ -136,7 +136,7 @@ func attachStorage(ctx context.Context, req *mcp.CallToolRequest, in AttachStora
 		litestreamImage = strings.TrimSpace(os.Getenv("AZURE_LITESTREAM_IMAGE"))
 	}
 	if litestreamImage == "" {
-		return nil, AttachStorageOut{}, fmt.Errorf("litestream_image is required: first run import_public_image with source litestream/litestream:<version> (a pinned 0.5.x tag from Docker Hub), then pass litestream_image litestream/litestream:<version>")
+		return nil, AttachStorageOut{}, fmt.Errorf("no Litestream image configured: AZURE_LITESTREAM_IMAGE is not set on the MCP server — redeploy it with deploy/deploy.ps1, which imports the pinned Litestream image and sets it")
 	}
 	ref, err := parseImageRef(litestreamImage, clients.cfg.acrLoginServer())
 	if err != nil {
@@ -145,7 +145,7 @@ func attachStorage(ctx context.Context, req *mcp.CallToolRequest, in AttachStora
 	if ref.Digest == "" {
 		digest, err := clients.resolveTagToDigest(ctx, ref.Repository, ref.Tag)
 		if err != nil {
-			return nil, AttachStorageOut{}, fmt.Errorf("%w — import it first with import_public_image (source litestream/%s)", err, strings.TrimPrefix(ref.Repository+":"+ref.Tag, "litestream/"))
+			return nil, AttachStorageOut{}, fmt.Errorf("%w — the Litestream image is missing from the ACR: redeploy the MCP server with deploy/deploy.ps1, which imports it", err)
 		}
 		ref.Digest = digest
 	}

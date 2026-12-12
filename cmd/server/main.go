@@ -172,7 +172,7 @@ func main() {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "attach_storage",
-		Description: "Give a sandbox app a persistent SQLite database. The app just opens DATABASE_PATH (/data/app.db; DATABASE_URL also set) — no storage code. Behind it: a per-app storage account, and Litestream (restore on start + continuous replication to Blob, ~1s) added as an init container and sidecar; the storage key goes only to those two containers. Forces max_replicas 1 (single writer). Needs a Litestream image in this ACR: import_public_image source litestream/litestream:<0.5.x tag>, then pass litestream_image. Never waits: if the new storage account is still provisioning it says so — call again (idempotent); otherwise it starts the update and returns the new revision name to poll with get_app_images.",
+		Description: "Give a sandbox app a persistent SQLite database. The app just opens DATABASE_PATH (/data/app.db; DATABASE_URL also set) — no storage code. Behind it: a per-app storage account, and Litestream (restore on start + continuous replication to Blob, ~1s) added as an init container and sidecar; the storage key goes only to those two containers. Forces max_replicas 1 (single writer). Uses the platform's pinned Litestream image (no image needed from the caller). Never waits: if the new storage account is still provisioning it says so — call again (idempotent); otherwise it starts the update and returns the new revision name to poll with get_app_images.",
 	}, attachStorage)
 
 	// Stateless + JSON responses: no server-side sessions, so a restart or

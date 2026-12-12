@@ -370,6 +370,14 @@ polls. Changes:
 - **Limits:** ~1s data-loss window on a hard crash; brief old/new revision
   overlap during `swap_image`; database bounded by ephemeral disk; the
   Litestream image must have `/bin/sh` (the official image is Alpine-based —
-  verify on first run). Restore flags (`-if-replica-exists`, `-o`) are from
-  the Litestream CLI docs — verify against the pinned 0.5.x version.
+  verify on first run). Restore flags (`-if-replica-exists`, `-o`) need
+  Litestream ≥ 0.5.1 (0.5.0 dropped `-if-replica-exists`).
 - Not yet: `detach_storage` / cleanup tool, `files` kind (Azure Files mount).
+- **Litestream image is platform-managed** (follow-up, Dec 12, 2026):
+  `deploy.ps1` pins `$LitestreamVersion` (0.5.2), imports
+  `litestream/litestream:<version>` into the ACR once (skipped if present),
+  sets `AZURE_LITESTREAM_IMAGE`, and adds `litestream/litestream` to
+  `AZURE_PROTECTED_REPOSITORIES` so agents cannot tag/build/import over it.
+  `attach_storage` needs only `app`; `litestream_image` is an optional
+  override. 0.5.0 is avoided: it dropped `restore -if-replica-exists`
+  (restored in 0.5.1) and had restore bugs fixed in 0.5.2.
